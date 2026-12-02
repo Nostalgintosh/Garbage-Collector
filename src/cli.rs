@@ -1,0 +1,347 @@
+//**********************************************************************
+//* IDENTIFICATION DIVISION.
+//*   PROGRAM-ID.     TGCCLI.
+//*   VERSION.        y2026.1 SV v0.00.1.
+//*   REMARKS.        ZERO-DEPENDENCY STD::ENV::ARGS PARM PARSER.
+//*
+//* DATA DIVISION.
+//*   WORKING-STORAGE SECTION.
+//*     01 WS-VERSION  PIC X(20) VALUE "y2026.1 SV v0.00.1".
+//*     01 WS-COMMAND  (CHECK | STATUS | SWEEP | PROTECT | HELP | VERSION).
+//*
+//* PROCEDURE DIVISION.
+//*   1000-PARSE-ENV.
+//*   2000-PARSE-SUBCOMMAND.
+//*   3000-FORMAT-USAGE.
+//**********************************************************************
+
+use std::path::PathBuf;
+
+pub const VERSION: &str = "y2026.1 SV v0.00.1";
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Cli {
+    pub command: Command,
+    pub no_color: bool,
+    pub ledger_path: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Check {
+        verbose: bool,
+    },
+    Status {
+        verbose: bool,
+    },
+    Sweep {
+        execute: bool,
+        force: bool,
+        verbose: bool,
+    },
+    Protect {
+        target: Option<String>,
+        remove: bool,
+        list: bool,
+    },
+    Help,
+    Version,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CliError {
+    pub message: String,
+    pub help: Option<String>,
+}
+
+impl CliError {
+    fn new(message: impl Into<String>, help: Option<String>) -> Self {
+        Self {
+            message: message.into(),
+            help,
+        }
+    }
+}
+
+pub fn parse_env() -> Result<Cli, CliError> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_args(&args)
+}
+
+pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
+    let mut no_color = false;
+    let mut ledger_path: Option<PathBuf> = None;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--no-color" => {
+                no_color = true;
+                i += 1;
+            }
+            "--ledger" => {
+                let next = args.get(i + 1).ok_or_else(|| {
+                    CliError::new(
+                        "missing value for `--ledger`",
+                        Some("usage: --ledger <path/to/ledger.tsv>".to_string()),
+                    )
+                })?;
+                ledger_path = Some(PathBuf::from(next));
+                i += 2;
+            }
+            _ if arg.starts_with("--ledger=") => {
+                let val = &arg["--ledger=".len()..];
+                if val.is_empty() {
+                    return Err(CliError::new(
+                        "empty value for `--ledger=`",
+                        Some("usage: --ledger <path/to/ledger.tsv>".to_string()),
+                    ));
+                }
+                ledger_path = Some(PathBuf::from(val));
+                i += 1;
+            }
+            _ => {
+                positional.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+
+    if positional.is_empty() {
+        return Ok(Cli {
+            command: Command::Help,
+            no_color,
+            ledger_path,
+        });
+    }
+
+    let sub = positional[0].as_str();
+    let rest = &positional[1..];
+
+    let command = match sub {
+        "-h" | "--help" | "help" => Command::Help,
+        "-V" | "--version" | "version" => Command::Version,
+        "check" => parse_check(rest)?,
+        "status" => parse_status(rest)?,
+        "sweep" => parse_sweep(rest)?,
+        "protect" => parse_protect(rest)?,
+        other => {
+            return Err(CliError::new(
+                format!("unknown subcommand `{other}`"),
+                Some("available subcommands: check, status, sweep, protect, help".to_string()),
+            ));
+        }
+    };
+
+    Ok(Cli {
+        command,
+        no_color,
+        ledger_path,
+    })
+}
+
+fn parse_check(args: &[String]) -> Result<Command, CliError> {
+    let mut verbose = false;
+    for arg in args {
+        match arg.as_str() {
+            "-v" | "--verbose" => verbose = true,
+            "-h" | "--help" => return Ok(Command::Help),
+            other => {
+                return Err(CliError::new(
+                    format!("unexpected argument `{other}` for `tgc check`"),
+                    Some("usage: tgc check [--verbose]".to_string()),
+                ));
+            }
+        }
+    }
+    Ok(Command::Check { verbose })
+}
+
+fn parse_status(args: &[String]) -> Result<Command, CliError> {
+    let mut verbose = false;
+    for arg in args {
+        match arg.as_str() {
+            "-v" | "--verbose" => verbose = true,
+            "-h" | "--help" => return Ok(Command::Help),
+            other => {
+                return Err(CliError::new(
+                    format!("unexpected argument `{other}` for `tgc status`"),
+                    Some("usage: tgc status [--verbose]".to_string()),
+                ));
+            }
+        }
+    }
+    Ok(Command::Status { verbose })
+}
+
+fn parse_sweep(args: &[String]) -> Result<Command, CliError> {
+    let mut execute = false;
+    let mut force = false;
+    let mut verbose = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--execute" => execute = true,
+            "--dry-run" => execute = false,
+            "--force" => force = true,
+            "-v" | "--verbose" => verbose = true,
+            "-h" | "--help" => return Ok(Command::Help),
+            other => {
+                return Err(CliError::new(
+                    format!("unexpected argument `{other}` for `tgc sweep`"),
+                    Some("usage: tgc sweep [--execute] [--force] [--verbose]".to_string()),
+                ));
+            }
+        }
+    }
+
+    Ok(Command::Sweep {
+        execute,
+        force,
+        verbose,
+    })
+}
+
+fn parse_protect(args: &[String]) -> Result<Command, CliError> {
+    let mut target: Option<String> = None;
+    let mut remove = false;
+    let mut list = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--remove" | "-r" => remove = true,
+            "--list" | "-l" => list = true,
+            "-h" | "--help" => return Ok(Command::Help),
+            other if other.starts_with('-') => {
+                return Err(CliError::new(
+                    format!("unexpected flag `{other}` for `tgc protect`"),
+                    Some("usage: tgc protect <target> [--remove] | tgc protect --list".to_string()),
+                ));
+            }
+            other => {
+                if target.is_some() {
+                    return Err(CliError::new(
+                        format!("unexpected extra target `{other}`"),
+                        Some("specify one path, bundle ID, or app name at a time".to_string()),
+                    ));
+                }
+                target = Some(other.to_string());
+            }
+        }
+    }
+
+    if !list && target.is_none() {
+        return Err(CliError::new(
+            "`tgc protect` requires a <target> or `--list`",
+            Some("example: tgc protect com.example.app".to_string()),
+        ));
+    }
+
+    Ok(Command::Protect {
+        target,
+        remove,
+        list,
+    })
+}
+
+pub fn usage_text() -> String {
+    format!(
+        "\
+The Garbage Collector (tgc) {VERSION} — macOS Edition
+Treats ~/Library metadata like Rust's ownership model with a 30-hour drop delay.
+
+USAGE:
+    tgc [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]
+
+SUBCOMMANDS:
+    check      Index installed owners, scan ~/Library, and update quarantine ledger
+    status     Inspect quarantined references, remaining 30-hour TTL, and protected rules
+    sweep      Drop expired dangling references (defaults to --dry-run)
+    protect    Pin a path, bundle ID, or app name with `'static` lifetime
+    help       Show this help message
+    version    Print version information
+
+SWEEP OPTIONS:
+    --execute  Actually stage and delete expired items (default is --dry-run)
+    --force    Ignore 30-hour quarantine TTL (still enforces safelist & protected list)
+
+PROTECT OPTIONS:
+    --list     List all protected (`'static`) targets
+    --remove   Unpin a previously protected target
+
+GLOBAL OPTIONS:
+    --verbose, -v        Show detailed owner/scanner diagnostics
+    --no-color           Disable ANSI terminal colors
+    --ledger <PATH>      Override default ledger file path
+    -h, --help           Print help information
+    -V, --version        Print version information"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn sweep_defaults_to_dry_run() {
+        let cli = parse_args(&s(&["sweep"])).unwrap();
+        assert_eq!(
+            cli.command,
+            Command::Sweep {
+                execute: false,
+                force: false,
+                verbose: false
+            }
+        );
+    }
+
+    #[test]
+    fn sweep_accepts_execute_and_force() {
+        let cli = parse_args(&s(&["sweep", "--execute", "--force", "--no-color"])).unwrap();
+        assert!(cli.no_color);
+        assert_eq!(
+            cli.command,
+            Command::Sweep {
+                execute: true,
+                force: true,
+                verbose: false
+            }
+        );
+    }
+
+    #[test]
+    fn protect_requires_target_or_list() {
+        assert!(parse_args(&s(&["protect"])).is_err());
+        let list = parse_args(&s(&["protect", "--list"])).unwrap();
+        assert_eq!(
+            list.command,
+            Command::Protect {
+                target: None,
+                remove: false,
+                list: true
+            }
+        );
+        let pin = parse_args(&s(&["protect", "com.example.foo"])).unwrap();
+        assert_eq!(
+            pin.command,
+            Command::Protect {
+                target: Some("com.example.foo".to_string()),
+                remove: false,
+                list: false
+            }
+        );
+    }
+
+    #[test]
+    fn global_ledger_flag_works() {
+        let cli = parse_args(&s(&["--ledger", "/tmp/test.tsv", "status", "-v"])).unwrap();
+        assert_eq!(cli.ledger_path, Some(PathBuf::from("/tmp/test.tsv")));
+        assert_eq!(cli.command, Command::Status { verbose: true });
+    }
+}

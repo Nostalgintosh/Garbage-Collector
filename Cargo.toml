@@ -1,0 +1,20 @@
+[package]
+name = "tgc"
+version = "0.0.1"
+edition = "2021"
+description = "The Garbage Collector (tgc) — Rust-inspired ownership garbage collector for macOS ~/Library metadata"
+license = "MIT"
+
+[[bin]]
+name = "tgc"
+path = "src/main.rs"
+
+[dependencies]
+# Hard constraint: zero external crates (pure Rust std only).
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

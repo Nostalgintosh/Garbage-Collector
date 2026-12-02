@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.local.tgc</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <!-- Update path if tgc is installed elsewhere (e.g., /opt/homebrew/bin/tgc) -->
+        <string>/usr/local/bin/tgc</string>
+        <string>check</string>
+        <string>--no-color</string>
+    </array>
+
+    <!-- Run once every hour (3600 seconds) to track newly dangling references -->
+    <key>StartInterval</key>
+    <integer>3600</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>LowPriorityIO</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/tmp/com.local.tgc.stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/tmp/com.local.tgc.stderr.log</string>
+</dict>
+</plist>
