@@ -1,26 +1,27 @@
-//**********************************************************************
-//* IDENTIFICATION DIVISION.
-//*   PROGRAM-ID.     TGCSCAN.
-//*   VERSION.        y2026.1 SV v0.00.1.
-//*   REMARKS.        ~/Library WALKER & MACOS SYSTEM SAFELIST FILTER.
-//*
-//* ENVIRONMENT DIVISION.
-//*   INPUT-OUTPUT SECTION.
-//*     FILE-CONTROL.
-//*       SELECT LIBRARY-ROOT ASSIGN TO ~/Library/*.
-//*
-//* DATA DIVISION.
-//*   WORKING-STORAGE SECTION.
-//*     01 WS-SCAN-CATEGORIES  (9 MACOS LIBRARY SUBDIRECTORIES).
-//*     01 WS-SCAN-SUMMARY     (DANGLING, OWNED, SAFELISTED, PROTECTED).
-//*
-//* PROCEDURE DIVISION.
-//*   1000-SCAN-LIBRARY.
-//*   2000-CHECK-SAFELIST.
-//*   3000-COMPUTE-ENTRY-BYTES.
-//**********************************************************************
+//! ======================================================================
+//! IDENTIFICATION DIVISION.
+//!   PROGRAM-ID:   TGC-SCANNER
+//!   VERSION:      y2026.1 SV v0.00.1 (0.1.0)
+//!   REMARKS:      ~/Library WALKER & MACOS SYSTEM SAFELIST FILTER.
+//!
+//! ENVIRONMENT DIVISION.
+//!   INPUT-OUTPUT SECTION.
+//!     FILE-CONTROL.
+//!       SELECT LIBRARY-ROOT ASSIGN TO "~/Library/*".
+//!
+//! DATA DIVISION.
+//!   WORKING-STORAGE SECTION.
+//!     01 WS-SCAN-CATEGORIES  (9 MACOS LIBRARY SUBDIRECTORIES).
+//!     01 WS-SCAN-SUMMARY     (DANGLING, OWNED, SAFELISTED, PROTECTED, PARTIAL-ERRORS).
+//!
+//! PROCEDURE DIVISION.
+//!   1000-SCAN-LIBRARY.
+//!   2000-CHECK-SAFELIST.
+//!   3000-COMPUTE-ENTRY-BYTES.
+//! ======================================================================
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::ledger::Ledger;
@@ -54,8 +55,10 @@ pub struct ScanSummary {
     pub owned_count: usize,
     pub safelisted_count: usize,
     pub protected_count: usize,
+    pub partial_errors: Vec<(PathBuf, String)>,
 }
 
+/// 1000-SCAN-LIBRARY
 pub fn scan_library(home: &Path, owners: &OwnerIndex, ledger: &Ledger) -> ScanSummary {
     let mut summary = ScanSummary::default();
     let library_root = home.join("Library");
@@ -64,17 +67,30 @@ pub fn scan_library(home: &Path, owners: &OwnerIndex, ledger: &Ledger) -> ScanSu
         let cat_dir = library_root.join(category);
         let entries = match fs::read_dir(&cat_dir) {
             Ok(e) => e,
-            Err(_) => continue,
+            Err(err) => {
+                if err.kind() == ErrorKind::PermissionDenied {
+                    summary
+                        .partial_errors
+                        .push((cat_dir, format!("permission denied: {err}")));
+                }
+                continue;
+            }
         };
 
         for entry in entries.flatten() {
             let path = entry.path();
             let meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
-                Err(_) => continue,
+                Err(err) => {
+                    if err.kind() == ErrorKind::PermissionDenied {
+                        summary
+                            .partial_errors
+                            .push((path, format!("permission denied: {err}")));
+                    }
+                    continue;
+                }
             };
 
-            // Never follow or delete symlinks in ~/Library.
             if meta.file_type().is_symlink() {
                 summary.safelisted_count += 1;
                 continue;
@@ -103,7 +119,7 @@ pub fn scan_library(home: &Path, owners: &OwnerIndex, ledger: &Ledger) -> ScanSu
                 continue;
             }
 
-            let size_bytes = entry_size_bytes(&path, 0);
+            let size_bytes = entry_size_bytes(&path, 0, &mut summary.partial_errors);
             summary.dangling.push(DanglingRef {
                 path,
                 category,
@@ -119,8 +135,7 @@ pub fn scan_library(home: &Path, owners: &OwnerIndex, ledger: &Ledger) -> ScanSu
     summary
 }
 
-/// Built-in macOS & system safelist. Items matching this filter are never
-/// flagged as dangling references and never deleted by `tgc`.
+/// 2000-CHECK-SAFELIST — Built-in macOS & system safelist.
 pub fn is_safelisted(entry_name: &str) -> bool {
     if entry_name.starts_with('.') {
         return true;
@@ -198,7 +213,6 @@ pub fn is_safelisted(entry_name: &str) -> bool {
             | "ubiquity"
             | "weather"
             | "windowserver"
-            // Common developer toolchain caches that are not .app bundles
             | "cargo"
             | "rustup"
             | "pip"
@@ -214,8 +228,8 @@ pub fn is_safelisted(entry_name: &str) -> bool {
     )
 }
 
-/// Computes total disk bytes for a file or directory without following symlinks.
-fn entry_size_bytes(path: &Path, depth: usize) -> u64 {
+/// 3000-COMPUTE-ENTRY-BYTES — Recursive byte count without following symlinks.
+fn entry_size_bytes(path: &Path, depth: usize, partial_errors: &mut Vec<(PathBuf, String)>) -> u64 {
     const MAX_DEPTH: usize = 16;
     if depth > MAX_DEPTH {
         return 0;
@@ -223,7 +237,12 @@ fn entry_size_bytes(path: &Path, depth: usize) -> u64 {
 
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(_) => return 0,
+        Err(err) => {
+            if err.kind() == ErrorKind::PermissionDenied && depth == 0 {
+                partial_errors.push((path.to_path_buf(), format!("permission denied: {err}")));
+            }
+            return 0;
+        }
     };
 
     if meta.file_type().is_symlink() {
@@ -236,10 +255,20 @@ fn entry_size_bytes(path: &Path, depth: usize) -> u64 {
 
     if meta.is_dir() {
         let mut total = 0u64;
-        if let Ok(entries) = fs::read_dir(path) {
-            for entry in entries.flatten() {
-                total = total.saturating_add(entry_size_bytes(&entry.path(), depth + 1));
+        match fs::read_dir(path) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    total = total.saturating_add(entry_size_bytes(
+                        &entry.path(),
+                        depth + 1,
+                        partial_errors,
+                    ));
+                }
             }
+            Err(err) if err.kind() == ErrorKind::PermissionDenied && depth == 0 => {
+                partial_errors.push((path.to_path_buf(), format!("permission denied: {err}")));
+            }
+            Err(_) => {}
         }
         return total;
     }

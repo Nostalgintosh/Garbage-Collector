@@ -1,29 +1,35 @@
-//**********************************************************************
-//* IDENTIFICATION DIVISION.
-//*   PROGRAM-ID.     TGCROOTS.
-//*   VERSION.        y2026.1 SV v0.00.1.
-//*   REMARKS.        MACOS .APP BUNDLE & $PATH ACTIVE OWNER INDEXER.
-//*
-//* ENVIRONMENT DIVISION.
-//*   INPUT-OUTPUT SECTION.
-//*     FILE-CONTROL.
-//*       SELECT APP-ROOTS  ASSIGN TO /Applications, /System/Applications, ~/Applications.
-//*       SELECT PATH-BINS  ASSIGN TO $PATH, /opt/homebrew/bin, /usr/local/bin.
-//*
-//* DATA DIVISION.
-//*   WORKING-STORAGE SECTION.
-//*     01 WS-OWNER-INDEX (BUNDLE-IDS, APP-NAMES, VENDORS, CLI-BINARIES).
-//*
-//* PROCEDURE DIVISION.
-//*   1000-BUILD-OWNER-INDEX.
-//*   2000-SCAN-APP-BUNDLES.
-//*   3000-PARSE-INFO-PLIST.
-//*   4000-RESOLVE-OWNER-MATCH.
-//**********************************************************************
+//! ======================================================================
+//! IDENTIFICATION DIVISION.
+//!   PROGRAM-ID:   TGC-ROOTS
+//!   VERSION:      y2026.1 SV v0.00.1 (0.1.0)
+//!   REMARKS:      MACOS `.app` BUNDLE & `$PATH` ACTIVE OWNER INDEXER.
+//!
+//! ENVIRONMENT DIVISION.
+//!   INPUT-OUTPUT SECTION.
+//!     FILE-CONTROL.
+//!       SELECT APP-ROOTS  ASSIGN TO "/Applications", "/System/Applications", "~/Applications".
+//!       SELECT PATH-BINS  ASSIGN TO "$PATH", "/opt/homebrew/bin", "/usr/local/bin".
+//!
+//! DATA DIVISION.
+//!   WORKING-STORAGE SECTION.
+//!     01 WS-OWNER-INDEX.
+//!        05 BUNDLE-IDS        (BTreeSet<String>).
+//!        05 APP-NAMES         (BTreeSet<String>).
+//!        05 VENDOR-NAMESPACES (BTreeSet<String>).
+//!        05 CLI-BINARIES      (BTreeSet<String>).
+//!        05 PARTIAL-ERRORS    (Vec<(PathBuf, String)> — ESCALATES TO RC=08).
+//!
+//! PROCEDURE DIVISION.
+//!   1000-BUILD-OWNER-INDEX.
+//!   2000-SCAN-APP-BUNDLES.
+//!   3000-PARSE-INFO-PLIST.
+//!   4000-RESOLVE-OWNER-MATCH.
+//! ======================================================================
 
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -38,9 +44,15 @@ pub struct OwnerIndex {
     pub cli_binaries: BTreeSet<String>,
     pub app_bundle_count: usize,
     pub cli_binary_count: usize,
+    pub partial_errors: Vec<(PathBuf, String)>,
 }
 
 impl OwnerIndex {
+    pub fn total_roots(&self) -> usize {
+        self.app_bundle_count + self.cli_binary_count
+    }
+
+    /// 1000-BUILD-OWNER-INDEX
     pub fn build(home: &Path) -> Self {
         let mut index = Self::default();
 
@@ -91,13 +103,20 @@ impl OwnerIndex {
         index
     }
 
+    /// 2000-SCAN-APP-BUNDLES
     fn scan_app_dir(&mut self, dir: &Path, depth: usize) {
         if depth > 2 {
             return;
         }
         let entries = match fs::read_dir(dir) {
             Ok(e) => e,
-            Err(_) => return,
+            Err(err) => {
+                if err.kind() == ErrorKind::PermissionDenied {
+                    self.partial_errors
+                        .push((dir.to_path_buf(), format!("permission denied: {err}")));
+                }
+                return;
+            }
         };
 
         for entry in entries.flatten() {
@@ -119,7 +138,6 @@ impl OwnerIndex {
             if is_app {
                 self.index_app_bundle(&path);
             } else if depth < 2 {
-                // Recurse into subfolders like /Applications/Utilities or /Applications/Setapp
                 self.scan_app_dir(&path, depth + 1);
             }
         }
@@ -133,18 +151,27 @@ impl OwnerIndex {
         }
 
         let plist_path = app_path.join("Contents").join("Info.plist");
-        if let Some(meta) = parse_info_plist(&plist_path) {
-            if let Some(bid) = meta.bundle_id {
-                self.insert_bundle_id(&bid);
+        if !plist_path.exists() {
+            return;
+        }
+
+        match parse_info_plist(&plist_path) {
+            Ok(meta) => {
+                if let Some(bid) = meta.bundle_id {
+                    self.insert_bundle_id(&bid);
+                }
+                if let Some(name) = meta.bundle_name {
+                    self.insert_name(&name);
+                }
+                if let Some(display) = meta.display_name {
+                    self.insert_name(&display);
+                }
+                if let Some(exec) = meta.executable {
+                    self.insert_name(&exec);
+                }
             }
-            if let Some(name) = meta.bundle_name {
-                self.insert_name(&name);
-            }
-            if let Some(display) = meta.display_name {
-                self.insert_name(&display);
-            }
-            if let Some(exec) = meta.executable {
-                self.insert_name(&exec);
+            Err(reason) => {
+                self.partial_errors.push((plist_path, reason));
             }
         }
     }
@@ -152,14 +179,20 @@ impl OwnerIndex {
     fn scan_bin_dir(&mut self, dir: &Path) {
         let entries = match fs::read_dir(dir) {
             Ok(e) => e,
-            Err(_) => return,
+            Err(err) => {
+                if err.kind() == ErrorKind::PermissionDenied {
+                    self.partial_errors
+                        .push((dir.to_path_buf(), format!("permission denied: {err}")));
+                }
+                return;
+            }
         };
 
         for entry in entries.flatten() {
             let name = entry.file_name();
             if let Some(s) = name.to_str() {
                 let lower = s.to_ascii_lowercase();
-                if self.cli_binaries.insert(lower.clone()) {
+                if self.cli_binaries.insert(lower) {
                     self.cli_binary_count += 1;
                 }
                 let compact = normalize_token(s);
@@ -177,7 +210,6 @@ impl OwnerIndex {
         }
         self.bundle_ids.insert(lower.clone());
 
-        // Extract vendor and product tokens from reverse-DNS bundle IDs (e.g., com.google.Chrome)
         let parts: Vec<&str> = lower.split('.').filter(|p| !p.is_empty()).collect();
         if parts.len() >= 3 {
             let vendor = parts[1];
@@ -205,18 +237,16 @@ impl OwnerIndex {
         }
     }
 
-    /// Returns true if an entry in `~/Library/<category>/<entry_name>` has an active owner.
+    /// 4000-RESOLVE-OWNER-MATCH
     pub fn has_owner(&self, entry_name: &str) -> bool {
         let cleaned = strip_known_suffixes(entry_name);
         let lower = cleaned.to_ascii_lowercase();
         let compact = normalize_token(cleaned);
 
-        // 1. Direct bundle ID match (including stripping team-ID or group. prefixes)
         for candidate in bundle_id_candidates(&lower) {
             if self.bundle_ids.contains(&candidate) {
                 return true;
             }
-            // Sub-helper / framework / ShipIt match: e.g. `com.spotify.client.helper` -> `com.spotify.client`
             for owned in &self.bundle_ids {
                 if candidate.starts_with(owned)
                     && candidate
@@ -231,7 +261,6 @@ impl OwnerIndex {
             }
         }
 
-        // 2. Direct app name, vendor namespace, or CLI binary match
         if self.app_names.contains(&lower)
             || self.vendor_namespaces.contains(&lower)
             || self.cli_binaries.contains(&lower)
@@ -247,7 +276,6 @@ impl OwnerIndex {
             return true;
         }
 
-        // 3. Reverse-DNS entry whose product token matches an installed app name
         let parts: Vec<&str> = lower.split('.').filter(|p| !p.is_empty()).collect();
         if parts.len() >= 3 {
             let vendor = parts[1];
@@ -272,24 +300,24 @@ struct PlistMeta {
     executable: Option<String>,
 }
 
-fn parse_info_plist(path: &Path) -> Option<PlistMeta> {
-    let raw = fs::read(path).ok()?;
+/// 3000-PARSE-INFO-PLIST
+fn parse_info_plist(path: &Path) -> Result<PlistMeta, String> {
+    let raw = fs::read(path).map_err(|e| format!("unreadable Info.plist: {e}"))?;
     let xml = if raw.starts_with(b"bplist00") {
-        // Fallback to macOS built-in /usr/bin/plutil for binary plists (zero Rust crates).
         let output = Command::new("/usr/bin/plutil")
             .args(["-convert", "xml1", "-o", "-"])
             .arg(path)
             .output()
-            .ok()?;
+            .map_err(|e| format!("plutil failed on Info.plist: {e}"))?;
         if !output.status.success() {
-            return None;
+            return Err("plutil returned non-zero status on binary Info.plist".to_string());
         }
         String::from_utf8_lossy(&output.stdout).into_owned()
     } else {
         String::from_utf8_lossy(&raw).into_owned()
     };
 
-    Some(extract_plist_keys(&xml))
+    Ok(extract_plist_keys(&xml))
 }
 
 fn extract_plist_keys(xml: &str) -> PlistMeta {
@@ -353,14 +381,12 @@ pub fn strip_known_suffixes(name: &str) -> &str {
 fn bundle_id_candidates(lower: &str) -> Vec<String> {
     let mut out = vec![lower.to_string()];
 
-    // Strip `group.` or `systemgroup.` prefixes (common in Group Containers)
     for prefix in ["group.", "systemgroup."] {
         if let Some(rest) = lower.strip_prefix(prefix) {
             out.push(rest.to_string());
         }
     }
 
-    // Strip 10-char Apple Team ID prefix like `ubf8t346g9.com.microsoft.teams`
     if let Some((prefix, rest)) = lower.split_once('.') {
         if prefix.len() == 10 && prefix.chars().all(|c| c.is_ascii_alphanumeric()) {
             out.push(rest.to_string());

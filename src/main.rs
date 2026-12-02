@@ -1,23 +1,36 @@
-//**********************************************************************
-//* IDENTIFICATION DIVISION.
-//*   PROGRAM-ID.     TGCMAIN.
-//*   VERSION.        y2026.1 SV v0.00.1.
-//*   DATE-WRITTEN.   2026-12-02.
-//*   REMARKS.        THE GARBAGE COLLECTOR (TGC) — MACOS EDITION.
-//*                   ENTRY POINT, JCL DD RESOLUTION & JOB DISPATCHER.
-//**********************************************************************
-
-//**********************************************************************
-//* ENVIRONMENT DIVISION.
-//*   CONFIGURATION SECTION.
-//*     SOURCE-COMPUTER.  APPLE-SILICON-OR-INTEL-MACOS.
-//*     OBJECT-COMPUTER.  AARCH64-OR-X86-64-APPLE-DARWIN.
-//*   INPUT-OUTPUT SECTION.
-//*     FILE-CONTROL.
-//*       SELECT LEDGER-FILE   ASSIGN TO TGC_DD_LEDGER (OR DEFAULT TSV).
-//*       SELECT AUDIT-FILE    ASSIGN TO TGC_DD_AUDIT  (OR DEFAULT LOG).
-//*       SELECT SYSOUT-STREAM ASSIGN TO STDOUT/STDERR.
-//**********************************************************************
+//! ======================================================================
+//! IDENTIFICATION DIVISION.
+//!   PROGRAM-ID:   TGC-MAC
+//!   VERSION:      y2026.1 SV v0.00.1 (0.1.0)
+//!   DATE-WRITTEN: 2026-12-02
+//!   REMARKS:      THE GARBAGE COLLECTOR (TGC) — MACOS EDITION.
+//!                 TREATS ~/Library METADATA LIKE RUST OWNERSHIP WITH A
+//!                 30-HOUR DROP DELAY AND JCL BATCH RETURN CODES.
+//!
+//! ENVIRONMENT DIVISION.
+//!   CONFIGURATION SECTION.
+//!     SOURCE-COMPUTER: APPLE-MACOS
+//!     OBJECT-COMPUTER: AARCH64-OR-X86-64-APPLE-DARWIN
+//!   INPUT-OUTPUT SECTION.
+//!     FILE-CONTROL.
+//!       FD LEDGER-FILE -> "~/Library/Application Support/tgc/ledger.dat"
+//!       FD AUDIT-FILE  -> "~/Library/Application Support/tgc/audit.log"
+//!       FD IGNORE-FILE -> "~/Library/Application Support/tgc/ignore.dat"
+//!
+//! DATA DIVISION (WORKING-STORAGE).
+//!   01 WS-RETURN-CODES.
+//!      05 RC-OK           PIC 9(02) VALUE 00.  (* CLEAN RUN                 *)
+//!      05 RC-WARNING      PIC 9(02) VALUE 04.  (* ORPHANS DETECTED/TRACKED  *)
+//!      05 RC-PARTIAL-ERR  PIC 9(02) VALUE 08.  (* PERMISSION/PLIST ERROR    *)
+//!      05 RC-SEVERE-ERR   PIC 9(02) VALUE 12.  (* LEDGER CORRUPT/WRITE FAIL *)
+//!
+//! PROCEDURE DIVISION.
+//!   step_1000_index_roots()
+//!   step_2000_scan_library()
+//!   step_3000_update_ledger()
+//!   step_4000_sweep_expired()
+//!   step_9000_emit_sysprint()
+//! ======================================================================
 
 mod cli;
 mod diag;
@@ -31,44 +44,43 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use cli::{Command, VERSION};
-use diag::{format_bytes, format_duration, shorten_home, Diagnostic, Printer};
-use ledger::{now_epoch_secs, Ledger, DROP_TTL_SECS};
+use diag::{format_bytes, format_duration, shorten_home, Diagnostic, Printer, SysprintSummary};
+use ledger::{now_epoch_secs, FileDescriptors, Ledger, ReconcileReport, DROP_TTL_SECS};
 use roots::OwnerIndex;
-use sweeper::SweepOptions;
+use scanner::ScanSummary;
+use sweeper::{SweepOptions, SweepReport};
 
-//**********************************************************************
-//* DATA DIVISION.
-//*   WORKING-STORAGE SECTION.
-//*     01 WS-RETURN-CODES.
-//*        05 RC-OK           PIC 9(4) VALUE 0000.
-//*        05 RC-WARNING      PIC 9(4) VALUE 0004.
-//*        05 RC-ERROR        PIC 9(4) VALUE 0008.
-//*        05 RC-SYNTAX       PIC 9(4) VALUE 0012.
-//**********************************************************************
+// ======================================================================
+// DATA DIVISION — WORKING-STORAGE SECTION
+// ======================================================================
 
-const RC_OK: u16 = 0;
-const RC_WARNING: u16 = 4;
-const RC_ERROR: u16 = 8;
-const RC_SYNTAX: u16 = 12;
+/// `RC = 00` — Clean run; zero dangling references found.
+pub const RC_OK: u8 = 0;
+/// `RC = 04` — Warning; dangling references detected or quarantined (30-hour timer active).
+pub const RC_WARNING: u8 = 4;
+/// `RC = 08` — Partial error; permission denied on a target path or unreadable `Info.plist`.
+pub const RC_PARTIAL_ERR: u8 = 8;
+/// `RC = 12` — Severe error; `ledger.dat` corruption or failed atomic write.
+pub const RC_SEVERE_ERR: u8 = 12;
 
 struct JobContext {
     home: PathBuf,
-    ledger_path: PathBuf,
-    audit_path: PathBuf,
+    fds: FileDescriptors,
+    sysprint: SysprintSummary,
 }
 
-//**********************************************************************
-//* PROCEDURE DIVISION.
-//*   0000-MAIN-CONTROL.
-//*   1000-RESOLVE-DD-FILES.
-//*   2000-STEP-CHECK.
-//*   3000-STEP-STATUS.
-//*   4000-STEP-SWEEP.
-//*   5000-STEP-PROTECT.
-//*   9000-TERMINATE-JOB.
-//**********************************************************************
+impl JobContext {
+    fn escalate_rc(&mut self, rc: u8) {
+        if rc > self.sysprint.final_rc {
+            self.sysprint.final_rc = rc;
+        }
+    }
+}
 
-/// 0000-MAIN-CONTROL
+// ======================================================================
+// PROCEDURE DIVISION
+// ======================================================================
+
 fn main() -> ExitCode {
     let parsed = match cli::parse_env() {
         Ok(c) => c,
@@ -79,7 +91,11 @@ fn main() -> ExitCode {
                 d = d.help(h);
             }
             printer.emit(&d);
-            return terminate_job(&printer, "PARSE", RC_SYNTAX, ExitCode::from(2));
+            let summary = SysprintSummary {
+                final_rc: RC_SEVERE_ERR,
+                ..SysprintSummary::default()
+            };
+            return step_9000_emit_sysprint(&printer, &summary);
         }
     };
 
@@ -88,75 +104,117 @@ fn main() -> ExitCode {
     match parsed.command {
         Command::Help => {
             println!("{}", cli::usage_text());
-            ExitCode::SUCCESS
+            ExitCode::from(RC_OK)
         }
         Command::Version => {
-            println!("tgc {VERSION}");
-            ExitCode::SUCCESS
+            println!("tgc {VERSION} (PROGRAM-ID: TGC-MAC)");
+            ExitCode::from(RC_OK)
         }
         cmd => {
-            let Some(ctx) = resolve_dd_files(parsed.ledger_path) else {
+            let Some(mut ctx) = step_0000_init_environment(parsed.ledger_path) else {
                 printer.emit(
                     &Diagnostic::error("could not determine `$HOME` directory")
                         .code("E0002")
                         .help("ensure the `HOME` environment variable is set"),
                 );
-                return terminate_job(&printer, "INIT", RC_ERROR, ExitCode::FAILURE);
+                let summary = SysprintSummary {
+                    final_rc: RC_SEVERE_ERR,
+                    ..SysprintSummary::default()
+                };
+                return step_9000_emit_sysprint(&printer, &summary);
             };
 
             match cmd {
-                Command::Check { verbose } => step_check(&ctx, verbose, &printer),
-                Command::Status { verbose } => step_status(&ctx, verbose, &printer),
+                Command::Check { verbose } => run_check_job(&mut ctx, verbose, &printer),
+                Command::Status { verbose } => run_status_job(&mut ctx, verbose, &printer),
                 Command::Sweep {
                     execute,
                     force,
                     verbose,
-                } => step_sweep(&ctx, execute, force, verbose, &printer),
+                } => run_sweep_job(&mut ctx, execute, force, verbose, &printer),
                 Command::Protect {
                     target,
                     remove,
                     list,
-                } => step_protect(&ctx, target, remove, list, &printer),
+                } => run_protect_job(&mut ctx, target, remove, list, &printer),
                 Command::Help | Command::Version => unreachable!(),
             }
         }
     }
 }
 
-/// 1000-RESOLVE-DD-FILES (Honors JCL-style `TGC_DD_LEDGER` and `TGC_DD_AUDIT` overrides)
-fn resolve_dd_files(cli_ledger: Option<PathBuf>) -> Option<JobContext> {
+/// ENVIRONMENT DIVISION initialization — resolves `FD LEDGER-FILE`, `FD AUDIT-FILE`, `FD IGNORE-FILE`.
+fn step_0000_init_environment(cli_ledger: Option<PathBuf>) -> Option<JobContext> {
     let home = env::var_os("HOME").map(PathBuf::from)?;
-    let ledger_path = cli_ledger
-        .or_else(|| env::var_os("TGC_DD_LEDGER").map(PathBuf::from))
-        .unwrap_or_else(|| Ledger::default_path(&home));
-    let audit_path = env::var_os("TGC_DD_AUDIT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| sweeper::default_audit_path(&home));
-
+    let fds = FileDescriptors::resolve(&home, cli_ledger);
     Some(JobContext {
         home,
-        ledger_path,
-        audit_path,
+        fds,
+        sysprint: SysprintSummary::default(),
     })
 }
 
-/// 2000-STEP-CHECK
-fn step_check(ctx: &JobContext, verbose: bool, printer: &Printer) -> ExitCode {
-    let mut ledger = match Ledger::load(&ctx.ledger_path) {
+/// Loads `FD LEDGER-FILE` and optional `FD IGNORE-FILE`.
+/// Corrupt `ledger.dat` escalates immediately to `RC = 12`.
+fn load_ledger_and_ignores(ctx: &mut JobContext, printer: &Printer) -> Option<Ledger> {
+    let mut ledger = match Ledger::load(&ctx.fds.ledger_file) {
         Ok(l) => l,
         Err(err) => {
             printer.emit(
-                &Diagnostic::error(format!("failed to load ledger: {err}"))
+                &Diagnostic::error(format!("failed to load FD LEDGER-FILE: {err}"))
                     .code("E0100")
-                    .location(shorten_home(&ctx.ledger_path, &ctx.home)),
+                    .location(shorten_home(&ctx.fds.ledger_file, &ctx.home))
+                    .help("verify or back up ledger.dat before re-running `tgc check`"),
             );
-            return terminate_job(printer, "STEP01/CHECK", RC_ERROR, ExitCode::FAILURE);
+            ctx.escalate_rc(RC_SEVERE_ERR);
+            return None;
         }
     };
 
+    if let Err(err) = ledger.load_ignore_file(&ctx.fds.ignore_file) {
+        printer.emit(
+            &Diagnostic::warning(format!("could not read FD IGNORE-FILE: {err}"))
+                .code("W0100")
+                .location(shorten_home(&ctx.fds.ignore_file, &ctx.home)),
+        );
+        ctx.escalate_rc(RC_PARTIAL_ERR);
+    }
+
+    Some(ledger)
+}
+
+/// PROCEDURE DIVISION — `step_1000_index_roots()`
+/// Indexes all active macOS `.app` bundles and `$PATH` CLI binary owners.
+fn step_1000_index_roots(ctx: &mut JobContext, verbose: bool, printer: &Printer) -> OwnerIndex {
     printer.status("Indexing", "macOS .app bundles and $PATH owners");
     let owners = OwnerIndex::build(&ctx.home);
+    ctx.sysprint.roots_indexed = owners.total_roots();
 
+    if !owners.partial_errors.is_empty() {
+        ctx.escalate_rc(RC_PARTIAL_ERR);
+        if verbose {
+            for (path, reason) in &owners.partial_errors {
+                printer.emit(
+                    &Diagnostic::warning(format!("owner index partial error: {reason}"))
+                        .code("W0108")
+                        .location(shorten_home(path, &ctx.home)),
+                );
+            }
+        }
+    }
+
+    owners
+}
+
+/// PROCEDURE DIVISION — `step_2000_scan_library()`
+/// Walks `~/Library/` metadata categories and applies safelist/protection filters.
+fn step_2000_scan_library(
+    ctx: &mut JobContext,
+    owners: &OwnerIndex,
+    ledger: &Ledger,
+    verbose: bool,
+    printer: &Printer,
+) -> ScanSummary {
     printer.status(
         "Checking",
         &format!(
@@ -164,9 +222,34 @@ fn step_check(ctx: &JobContext, verbose: bool, printer: &Printer) -> ExitCode {
             owners.app_bundle_count, owners.cli_binary_count
         ),
     );
-    let scan = scanner::scan_library(&ctx.home, &owners, &ledger);
-    let now = now_epoch_secs();
+    let scan = scanner::scan_library(&ctx.home, owners, ledger);
+    ctx.sysprint.targets_scanned = scan.total_inspected;
 
+    if !scan.partial_errors.is_empty() {
+        ctx.escalate_rc(RC_PARTIAL_ERR);
+        if verbose {
+            for (path, reason) in &scan.partial_errors {
+                printer.emit(
+                    &Diagnostic::warning(format!("library scan partial error: {reason}"))
+                        .code("W0109")
+                        .location(shorten_home(path, &ctx.home)),
+                );
+            }
+        }
+    }
+
+    scan
+}
+
+/// PROCEDURE DIVISION — `step_3000_update_ledger()`
+/// Reconciles detected dangling references into fixed-width `ledger.dat` via atomic write.
+fn step_3000_update_ledger(
+    ctx: &mut JobContext,
+    ledger: &mut Ledger,
+    scan: &ScanSummary,
+    now: u64,
+    printer: &Printer,
+) -> Option<ReconcileReport> {
     let dangling_tuples: Vec<(PathBuf, String, u64)> = scan
         .dangling
         .iter()
@@ -174,26 +257,94 @@ fn step_check(ctx: &JobContext, verbose: bool, printer: &Printer) -> ExitCode {
         .collect();
 
     let report = ledger.reconcile(now, &dangling_tuples);
+    ctx.sysprint.orphans_tracked = ledger.quarantined.len();
 
-    if let Err(err) = ledger.save(&ctx.ledger_path) {
+    if let Err(err) = ledger.save(&ctx.fds.ledger_file) {
         printer.emit(
-            &Diagnostic::error(format!("failed to save ledger: {err}"))
+            &Diagnostic::error(format!("atomic write to FD LEDGER-FILE failed: {err}"))
                 .code("E0101")
-                .location(shorten_home(&ctx.ledger_path, &ctx.home)),
+                .location(shorten_home(&ctx.fds.ledger_file, &ctx.home)),
         );
-        return terminate_job(printer, "STEP01/CHECK", RC_ERROR, ExitCode::FAILURE);
+        ctx.escalate_rc(RC_SEVERE_ERR);
+        return None;
     }
 
-    if !report.resurrected.is_empty() {
-        for entry in &report.resurrected {
+    Some(report)
+}
+
+/// PROCEDURE DIVISION — `step_4000_sweep_expired()`
+/// Evaluates 30-hour TTL, stages & deletes expired items (or dry-runs), and writes `FD AUDIT-FILE`.
+fn step_4000_sweep_expired(
+    ctx: &mut JobContext,
+    ledger: &mut Ledger,
+    owners: &OwnerIndex,
+    now: u64,
+    opts: SweepOptions,
+    printer: &Printer,
+) -> SweepReport {
+    let mode_label = if opts.execute { "EXECUTE" } else { "DRY-RUN" };
+    printer.status(
+        "Sweeping",
+        &format!(
+            "mode={mode_label}{} (re-verifying active owners)",
+            if opts.force { ", force=true" } else { "" }
+        ),
+    );
+
+    ctx.sysprint.targets_scanned = ledger.quarantined.len();
+    let report = sweeper::sweep(ledger, owners, &ctx.home, &ctx.fds.audit_file, now, opts);
+
+    if opts.execute {
+        ctx.sysprint.items_swept = report.dropped.len();
+        if let Err(err) = ledger.save(&ctx.fds.ledger_file) {
             printer.emit(
-                &Diagnostic::info(format!(
-                    "reference `{}` is no longer dangling (removed from quarantine)",
-                    entry.identifier
-                ))
-                .location(shorten_home(&entry.path, &ctx.home)),
+                &Diagnostic::error(format!("atomic write to FD LEDGER-FILE failed: {err}"))
+                    .code("E0101")
+                    .location(shorten_home(&ctx.fds.ledger_file, &ctx.home)),
             );
+            ctx.escalate_rc(RC_SEVERE_ERR);
         }
+    }
+
+    ctx.sysprint.orphans_tracked = ledger.quarantined.len();
+
+    if !report.errors.is_empty() {
+        ctx.escalate_rc(RC_PARTIAL_ERR);
+    } else if !ledger.quarantined.is_empty() || (report.dry_run && !report.dropped.is_empty()) {
+        ctx.escalate_rc(RC_WARNING);
+    }
+
+    report
+}
+
+/// PROCEDURE DIVISION — `step_9000_emit_sysprint()`
+/// Prints the tabular `SYSPRINT` batch summary and exits with the JCL condition code.
+fn step_9000_emit_sysprint(printer: &Printer, summary: &SysprintSummary) -> ExitCode {
+    printer.emit_sysprint(summary);
+    ExitCode::from(summary.final_rc)
+}
+
+fn run_check_job(ctx: &mut JobContext, verbose: bool, printer: &Printer) -> ExitCode {
+    let Some(mut ledger) = load_ledger_and_ignores(ctx, printer) else {
+        return step_9000_emit_sysprint(printer, &ctx.sysprint);
+    };
+
+    let owners = step_1000_index_roots(ctx, verbose, printer);
+    let scan = step_2000_scan_library(ctx, &owners, &ledger, verbose, printer);
+    let now = now_epoch_secs();
+
+    let Some(report) = step_3000_update_ledger(ctx, &mut ledger, &scan, now, printer) else {
+        return step_9000_emit_sysprint(printer, &ctx.sysprint);
+    };
+
+    for entry in &report.resurrected {
+        printer.emit(
+            &Diagnostic::info(format!(
+                "reference `{}` is no longer dangling (removed from quarantine)",
+                entry.identifier
+            ))
+            .location(shorten_home(&entry.path, &ctx.home)),
+        );
     }
 
     let max_display = if verbose { usize::MAX } else { 25 };
@@ -272,8 +423,8 @@ fn step_check(ctx: &JobContext, verbose: bool, printer: &Printer) -> ExitCode {
                 scan.owned_count, scan.safelisted_count, scan.protected_count
             ),
         );
-        terminate_job(printer, "STEP01/CHECK", RC_OK, ExitCode::SUCCESS)
     } else {
+        ctx.escalate_rc(RC_WARNING);
         printer.status_warn(
             "Finished",
             &format!(
@@ -292,22 +443,14 @@ fn step_check(ctx: &JobContext, verbose: bool, printer: &Printer) -> ExitCode {
                 .help("preview with `tgc sweep` or drop with `tgc sweep --execute`"),
             );
         }
-        terminate_job(printer, "STEP01/CHECK", RC_WARNING, ExitCode::SUCCESS)
     }
+
+    step_9000_emit_sysprint(printer, &ctx.sysprint)
 }
 
-/// 3000-STEP-STATUS
-fn step_status(ctx: &JobContext, verbose: bool, printer: &Printer) -> ExitCode {
-    let ledger = match Ledger::load(&ctx.ledger_path) {
-        Ok(l) => l,
-        Err(err) => {
-            printer.emit(
-                &Diagnostic::error(format!("failed to load ledger: {err}"))
-                    .code("E0100")
-                    .location(shorten_home(&ctx.ledger_path, &ctx.home)),
-            );
-            return terminate_job(printer, "STEP01/STATUS", RC_ERROR, ExitCode::FAILURE);
-        }
+fn run_status_job(ctx: &mut JobContext, verbose: bool, printer: &Printer) -> ExitCode {
+    let Some(ledger) = load_ledger_and_ignores(ctx, printer) else {
+        return step_9000_emit_sysprint(printer, &ctx.sysprint);
     };
 
     let now = now_epoch_secs();
@@ -326,7 +469,13 @@ fn step_status(ctx: &JobContext, verbose: bool, printer: &Printer) -> ExitCode {
         }
     }
 
-    printer.status("Ledger", &shorten_home(&ctx.ledger_path, &ctx.home));
+    ctx.sysprint.orphans_tracked = ledger.quarantined.len();
+    if !ledger.quarantined.is_empty() {
+        ctx.escalate_rc(RC_WARNING);
+    }
+
+    printer.status("FD LEDGER", &shorten_home(&ctx.fds.ledger_file, &ctx.home));
+    printer.status("FD IGNORE", &shorten_home(&ctx.fds.ignore_file, &ctx.home));
     printer.status(
         "Quarantine",
         &format!(
@@ -340,7 +489,11 @@ fn step_status(ctx: &JobContext, verbose: bool, printer: &Printer) -> ExitCode {
     );
     printer.status(
         "Protected",
-        &format!("{} `'static` rule(s)", ledger.protected.len()),
+        &format!(
+            "{} `'static` rule(s) (+{} from ignore.dat)",
+            ledger.protected.len(),
+            ledger.external_ignores.len()
+        ),
     );
 
     if ledger.quarantined.is_empty() {
@@ -348,7 +501,7 @@ fn step_status(ctx: &JobContext, verbose: bool, printer: &Printer) -> ExitCode {
             &Diagnostic::info("quarantine ledger is empty")
                 .help("run `tgc check` to scan ~/Library for dangling references"),
         );
-        return terminate_job(printer, "STEP01/STATUS", RC_OK, ExitCode::SUCCESS);
+        return step_9000_emit_sysprint(printer, &ctx.sysprint);
     }
 
     let mut entries: Vec<_> = ledger.quarantined.values().collect();
@@ -376,28 +529,18 @@ fn step_status(ctx: &JobContext, verbose: bool, printer: &Printer) -> ExitCode {
         );
     }
 
-    let rc = if ready > 0 { RC_WARNING } else { RC_OK };
-    terminate_job(printer, "STEP01/STATUS", rc, ExitCode::SUCCESS)
+    step_9000_emit_sysprint(printer, &ctx.sysprint)
 }
 
-/// 4000-STEP-SWEEP
-fn step_sweep(
-    ctx: &JobContext,
+fn run_sweep_job(
+    ctx: &mut JobContext,
     execute: bool,
     force: bool,
     verbose: bool,
     printer: &Printer,
 ) -> ExitCode {
-    let mut ledger = match Ledger::load(&ctx.ledger_path) {
-        Ok(l) => l,
-        Err(err) => {
-            printer.emit(
-                &Diagnostic::error(format!("failed to load ledger: {err}"))
-                    .code("E0100")
-                    .location(shorten_home(&ctx.ledger_path, &ctx.home)),
-            );
-            return terminate_job(printer, "STEP01/SWEEP", RC_ERROR, ExitCode::FAILURE);
-        }
+    let Some(mut ledger) = load_ledger_and_ignores(ctx, printer) else {
+        return step_9000_emit_sysprint(printer, &ctx.sysprint);
     };
 
     if ledger.quarantined.is_empty() {
@@ -405,39 +548,19 @@ fn step_sweep(
             &Diagnostic::info("nothing in quarantine to sweep")
                 .help("run `tgc check` first to index dangling references"),
         );
-        return terminate_job(printer, "STEP01/SWEEP", RC_OK, ExitCode::SUCCESS);
+        return step_9000_emit_sysprint(printer, &ctx.sysprint);
     }
 
-    let mode_label = if execute { "EXECUTE" } else { "DRY-RUN" };
-    printer.status(
-        "Sweeping",
-        &format!(
-            "mode={mode_label}{} (re-verifying active owners)",
-            if force { ", force=true" } else { "" }
-        ),
-    );
-
-    let owners = OwnerIndex::build(&ctx.home);
+    let owners = step_1000_index_roots(ctx, verbose, printer);
     let now = now_epoch_secs();
-    let report = sweeper::sweep(
+    let report = step_4000_sweep_expired(
+        ctx,
         &mut ledger,
         &owners,
-        &ctx.home,
-        &ctx.audit_path,
         now,
         SweepOptions { execute, force },
+        printer,
     );
-
-    if execute {
-        if let Err(err) = ledger.save(&ctx.ledger_path) {
-            printer.emit(
-                &Diagnostic::error(format!("failed to update ledger after sweep: {err}"))
-                    .code("E0101")
-                    .location(shorten_home(&ctx.ledger_path, &ctx.home)),
-            );
-            return terminate_job(printer, "STEP01/SWEEP", RC_ERROR, ExitCode::FAILURE);
-        }
-    }
 
     for entry in &report.dropped {
         if report.dry_run {
@@ -505,54 +628,45 @@ fn step_sweep(
         );
     }
 
-    if report.errors.is_empty() {
-        let rc = if report.dry_run && !report.dropped.is_empty() {
-            RC_WARNING
-        } else {
-            RC_OK
-        };
-        terminate_job(printer, "STEP01/SWEEP", rc, ExitCode::SUCCESS)
-    } else {
-        terminate_job(printer, "STEP01/SWEEP", RC_ERROR, ExitCode::FAILURE)
-    }
+    step_9000_emit_sysprint(printer, &ctx.sysprint)
 }
 
-/// 5000-STEP-PROTECT
-fn step_protect(
-    ctx: &JobContext,
+fn run_protect_job(
+    ctx: &mut JobContext,
     target: Option<String>,
     remove: bool,
     list: bool,
     printer: &Printer,
 ) -> ExitCode {
-    let mut ledger = match Ledger::load(&ctx.ledger_path) {
-        Ok(l) => l,
-        Err(err) => {
-            printer.emit(
-                &Diagnostic::error(format!("failed to load ledger: {err}"))
-                    .code("E0100")
-                    .location(shorten_home(&ctx.ledger_path, &ctx.home)),
-            );
-            return terminate_job(printer, "STEP01/PROTECT", RC_ERROR, ExitCode::FAILURE);
-        }
+    let Some(mut ledger) = load_ledger_and_ignores(ctx, printer) else {
+        return step_9000_emit_sysprint(printer, &ctx.sysprint);
     };
+
+    ctx.sysprint.orphans_tracked = ledger.quarantined.len();
 
     if list {
         printer.status(
             "Protected",
-            &format!("{} `'static` rule(s)", ledger.protected.len()),
+            &format!(
+                "{} `'static` rule(s) (+{} from ignore.dat)",
+                ledger.protected.len(),
+                ledger.external_ignores.len()
+            ),
         );
-        if ledger.protected.is_empty() {
+        if ledger.protected.is_empty() && ledger.external_ignores.is_empty() {
             printer.emit(
                 &Diagnostic::info("no user-defined protection rules")
                     .help("add one with `tgc protect <bundle-id-or-path>`"),
             );
         } else {
             for entry in ledger.protected.values() {
-                println!("  'static  {}", entry.target);
+                println!("  'static  {}", entry.identifier);
+            }
+            for rule in &ledger.external_ignores {
+                println!("  ignore   {rule}");
             }
         }
-        return terminate_job(printer, "STEP01/PROTECT", RC_OK, ExitCode::SUCCESS);
+        return step_9000_emit_sysprint(printer, &ctx.sysprint);
     }
 
     let target = target.unwrap();
@@ -560,9 +674,12 @@ fn step_protect(
 
     if remove {
         if ledger.unprotect(&target) {
-            if let Err(err) = ledger.save(&ctx.ledger_path) {
-                printer.emit(&Diagnostic::error(format!("failed to save ledger: {err}")));
-                return terminate_job(printer, "STEP01/PROTECT", RC_ERROR, ExitCode::FAILURE);
+            if let Err(err) = ledger.save(&ctx.fds.ledger_file) {
+                printer.emit(&Diagnostic::error(format!(
+                    "atomic write to FD LEDGER-FILE failed: {err}"
+                )));
+                ctx.escalate_rc(RC_SEVERE_ERR);
+                return step_9000_emit_sysprint(printer, &ctx.sysprint);
             }
             printer.status(
                 "Unpinned",
@@ -573,15 +690,20 @@ fn step_protect(
                 &Diagnostic::warning(format!("`{target}` was not in the protected list"))
                     .help("run `tgc protect --list` to view active rules"),
             );
-            return terminate_job(printer, "STEP01/PROTECT", RC_WARNING, ExitCode::SUCCESS);
+            ctx.escalate_rc(RC_WARNING);
         }
-        return terminate_job(printer, "STEP01/PROTECT", RC_OK, ExitCode::SUCCESS);
+        return step_9000_emit_sysprint(printer, &ctx.sysprint);
     }
 
     let (inserted, released) = ledger.protect(target.clone(), now, &ctx.home);
-    if let Err(err) = ledger.save(&ctx.ledger_path) {
-        printer.emit(&Diagnostic::error(format!("failed to save ledger: {err}")));
-        return terminate_job(printer, "STEP01/PROTECT", RC_ERROR, ExitCode::FAILURE);
+    ctx.sysprint.orphans_tracked = ledger.quarantined.len();
+
+    if let Err(err) = ledger.save(&ctx.fds.ledger_file) {
+        printer.emit(&Diagnostic::error(format!(
+            "atomic write to FD LEDGER-FILE failed: {err}"
+        )));
+        ctx.escalate_rc(RC_SEVERE_ERR);
+        return step_9000_emit_sysprint(printer, &ctx.sysprint);
     }
 
     if inserted {
@@ -597,12 +719,29 @@ fn step_protect(
         )));
     }
 
-    terminate_job(printer, "STEP01/PROTECT", RC_OK, ExitCode::SUCCESS)
+    step_9000_emit_sysprint(printer, &ctx.sysprint)
 }
 
-/// 9000-TERMINATE-JOB — Emits JCL-style job step completion code (MAXCC)
-fn terminate_job(printer: &Printer, step: &str, max_cc: u16, exit: ExitCode) -> ExitCode {
-    let summary = format!("IEF142I TGC {step} - STEP WAS EXECUTED - COND CODE {max_cc:04}");
-    println!("{}", printer.dim(&summary));
-    exit
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn condition_code_escalation_is_monotonic() {
+        let mut ctx = JobContext {
+            home: PathBuf::from("/Users/test"),
+            fds: FileDescriptors::resolve(Path::new("/Users/test"), None),
+            sysprint: SysprintSummary::default(),
+        };
+        assert_eq!(ctx.sysprint.final_rc, RC_OK);
+        ctx.escalate_rc(RC_WARNING);
+        assert_eq!(ctx.sysprint.final_rc, RC_WARNING);
+        ctx.escalate_rc(RC_OK);
+        assert_eq!(ctx.sysprint.final_rc, RC_WARNING);
+        ctx.escalate_rc(RC_PARTIAL_ERR);
+        assert_eq!(ctx.sysprint.final_rc, RC_PARTIAL_ERR);
+        ctx.escalate_rc(RC_SEVERE_ERR);
+        assert_eq!(ctx.sysprint.final_rc, RC_SEVERE_ERR);
+    }
 }

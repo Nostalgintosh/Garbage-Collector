@@ -1,41 +1,34 @@
-//**********************************************************************
-//* IDENTIFICATION DIVISION.
-//*   PROGRAM-ID.     TGCSWEEP.
-//*   VERSION.        y2026.1 SV v0.00.1.
-//*   REMARKS.        ATOMIC STAGING/DELETION & AUDIT LOGGING.
-//*
-//* ENVIRONMENT DIVISION.
-//*   INPUT-OUTPUT SECTION.
-//*     FILE-CONTROL.
-//*       SELECT STAGING-DIR ASSIGN TO ~/Library/Application Support/tgc/staging.
-//*       SELECT AUDIT-LOG   ASSIGN TO TGC_DD_AUDIT (OR DEFAULT audit.log).
-//*
-//* DATA DIVISION.
-//*   WORKING-STORAGE SECTION.
-//*     01 WS-SWEEP-OPTIONS  (EXECUTE, FORCE).
-//*     01 WS-SWEEP-REPORT   (DROPPED, SKIPPED-TTL, SKIPPED-SAFETY, ERRORS).
-//*
-//* PROCEDURE DIVISION.
-//*   1000-SWEEP-QUARANTINE.
-//*   2000-VERIFY-SAFE-TARGET.
-//*   3000-STAGE-AND-DELETE.
-//*   4000-WRITE-AUDIT-RECORD.
-//**********************************************************************
+//! ======================================================================
+//! IDENTIFICATION DIVISION.
+//!   PROGRAM-ID:   TGC-SWEEPER
+//!   VERSION:      y2026.1 SV v0.00.1 (0.1.0)
+//!   REMARKS:      ATOMIC STAGING/DELETION & AUDIT LOGGING (`FD AUDIT-FILE`).
+//!
+//! ENVIRONMENT DIVISION.
+//!   INPUT-OUTPUT SECTION.
+//!     FILE-CONTROL.
+//!       SELECT STAGING-DIR ASSIGN TO "~/Library/Application Support/tgc/staging".
+//!       SELECT AUDIT-FILE  ASSIGN TO "~/Library/Application Support/tgc/audit.log".
+//!
+//! DATA DIVISION.
+//!   WORKING-STORAGE SECTION.
+//!     01 WS-SWEEP-OPTIONS  (EXECUTE, FORCE).
+//!     01 WS-SWEEP-REPORT   (DROPPED, SKIPPED-TTL, SKIPPED-SAFETY, ERRORS).
+//!
+//! PROCEDURE DIVISION.
+//!   1000-SWEEP-QUARANTINE.
+//!   2000-VERIFY-SAFE-TARGET.
+//!   3000-STAGE-AND-DELETE.
+//!   4000-WRITE-AUDIT-RECORD.
+//! ======================================================================
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
-use crate::ledger::{Ledger, QuarantineEntry};
+use crate::ledger::{Ledger, LedgerRecord};
 use crate::roots::OwnerIndex;
 use crate::scanner::{is_safelisted, SCAN_CATEGORIES};
-
-pub fn default_audit_path(home: &Path) -> PathBuf {
-    home.join("Library")
-        .join("Application Support")
-        .join("tgc")
-        .join("audit.log")
-}
 
 #[derive(Clone, Copy, Debug)]
 pub struct SweepOptions {
@@ -46,18 +39,19 @@ pub struct SweepOptions {
 #[derive(Default, Debug)]
 pub struct SweepReport {
     pub dry_run: bool,
-    pub dropped: Vec<QuarantineEntry>,
-    pub skipped_ttl: Vec<QuarantineEntry>,
-    pub skipped_safety: Vec<(QuarantineEntry, String)>,
+    pub dropped: Vec<LedgerRecord>,
+    pub skipped_ttl: Vec<LedgerRecord>,
+    pub skipped_safety: Vec<(LedgerRecord, String)>,
     pub errors: Vec<(PathBuf, String)>,
     pub bytes_reclaimed: u64,
 }
 
+/// 1000-SWEEP-QUARANTINE
 pub fn sweep(
     ledger: &mut Ledger,
     owners: &OwnerIndex,
     home: &Path,
-    audit_path: &Path,
+    audit_file: &Path,
     now: u64,
     opts: SweepOptions,
 ) -> SweepReport {
@@ -66,7 +60,7 @@ pub fn sweep(
         ..SweepReport::default()
     };
 
-    let entries: Vec<QuarantineEntry> = ledger.quarantined.values().cloned().collect();
+    let entries: Vec<LedgerRecord> = ledger.quarantined.values().cloned().collect();
     let staging_root = home
         .join("Library")
         .join("Application Support")
@@ -86,14 +80,30 @@ pub fn sweep(
 
         // 2. Re-verify all safety invariants before touching disk
         if let Err(reason) = verify_safe_target(&entry.path, home) {
-            log_audit(audit_path, now, opts.execute, "SKIPPED", entry.size_bytes, &entry.path, &reason);
+            log_audit(
+                audit_file,
+                now,
+                opts.execute,
+                "SKIPPED",
+                entry.size_bytes,
+                &entry.path,
+                &reason,
+            );
             report.skipped_safety.push((entry, reason));
             continue;
         }
 
         if ledger.is_protected(&entry.path, &entry.identifier, home) {
             let reason = "protected (`'static` lifetime)".to_string();
-            log_audit(audit_path, now, opts.execute, "SKIPPED", entry.size_bytes, &entry.path, &reason);
+            log_audit(
+                audit_file,
+                now,
+                opts.execute,
+                "SKIPPED",
+                entry.size_bytes,
+                &entry.path,
+                &reason,
+            );
             report.skipped_safety.push((entry, reason));
             continue;
         }
@@ -101,14 +111,21 @@ pub fn sweep(
         if let Some(name) = entry.path.file_name().and_then(|n| n.to_str()) {
             if owners.has_owner(name) {
                 let reason = "active owner detected during pre-sweep re-check".to_string();
-                log_audit(audit_path, now, opts.execute, "SKIPPED", entry.size_bytes, &entry.path, &reason);
+                log_audit(
+                    audit_file,
+                    now,
+                    opts.execute,
+                    "SKIPPED",
+                    entry.size_bytes,
+                    &entry.path,
+                    &reason,
+                );
                 report.skipped_safety.push((entry, reason));
                 continue;
             }
         }
 
         if !entry.path.exists() {
-            // Already removed externally; clean up ledger entry if executing.
             if opts.execute {
                 dropped_paths.push(entry.path.clone());
             }
@@ -118,7 +135,7 @@ pub fn sweep(
         // 3. Dry-run mode: never mutate target files
         if !opts.execute {
             log_audit(
-                audit_path,
+                audit_file,
                 now,
                 false,
                 "WOULD_DROP",
@@ -135,7 +152,15 @@ pub fn sweep(
         if !staging_created {
             if let Err(err) = fs::create_dir_all(&staging_root) {
                 let msg = format!("failed to create staging directory: {err}");
-                log_audit(audit_path, now, true, "ERROR", entry.size_bytes, &entry.path, &msg);
+                log_audit(
+                    audit_file,
+                    now,
+                    true,
+                    "ERROR",
+                    entry.size_bytes,
+                    &entry.path,
+                    &msg,
+                );
                 report.errors.push((entry.path.clone(), msg));
                 continue;
             }
@@ -145,7 +170,7 @@ pub fn sweep(
         match stage_and_delete(&entry.path, &staging_root) {
             Ok(()) => {
                 log_audit(
-                    audit_path,
+                    audit_file,
                     now,
                     true,
                     "DROPPED",
@@ -159,18 +184,24 @@ pub fn sweep(
             }
             Err(err) => {
                 let msg = format!("failed to drop: {err}");
-                log_audit(audit_path, now, true, "ERROR", entry.size_bytes, &entry.path, &msg);
+                log_audit(
+                    audit_file,
+                    now,
+                    true,
+                    "ERROR",
+                    entry.size_bytes,
+                    &entry.path,
+                    &msg,
+                );
                 report.errors.push((entry.path.clone(), msg));
             }
         }
     }
 
-    // Remove dropped entries from the ledger
     for p in dropped_paths {
         ledger.quarantined.remove(&p);
     }
 
-    // Clean up empty staging directory
     if staging_created {
         let _ = fs::remove_dir(&staging_root);
     }
@@ -178,9 +209,7 @@ pub fn sweep(
     report
 }
 
-/// Strict boundary verification:
-/// Target MUST be a direct child (`~/Library/<category>/<entry>`) of a known scan category,
-/// MUST NOT contain traversal components, MUST NOT be a symlink, and MUST NOT be safelisted.
+/// 2000-VERIFY-SAFE-TARGET
 pub fn verify_safe_target(path: &Path, home: &Path) -> Result<(), String> {
     let library_root = home.join("Library");
     let rel = path
@@ -216,13 +245,13 @@ pub fn verify_safe_target(path: &Path, home: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 3000-STAGE-AND-DELETE
 fn stage_and_delete(target: &Path, staging_root: &Path) -> io::Result<()> {
     let file_name = target
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))?;
     let mut staged = staging_root.join(file_name);
 
-    // Avoid name collisions if two categories have the same folder name
     if staged.exists() {
         let mut idx = 1u32;
         loop {
@@ -235,10 +264,8 @@ fn stage_and_delete(target: &Path, staging_root: &Path) -> io::Result<()> {
         }
     }
 
-    // Atomic rename into staging directory on the same volume
     fs::rename(target, &staged)?;
 
-    // Now safely delete the staged copy
     let meta = fs::symlink_metadata(&staged)?;
     if meta.is_dir() {
         fs::remove_dir_all(&staged)?;
@@ -249,8 +276,9 @@ fn stage_and_delete(target: &Path, staging_root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// 4000-WRITE-AUDIT-RECORD
 fn log_audit(
-    audit_path: &Path,
+    audit_file: &Path,
     now: u64,
     execute: bool,
     action: &str,
@@ -258,12 +286,12 @@ fn log_audit(
     path: &Path,
     detail: &str,
 ) {
-    if let Some(parent) = audit_path.parent() {
+    if let Some(parent) = audit_file.parent() {
         if fs::create_dir_all(parent).is_err() {
             return;
         }
     }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(audit_path) {
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(audit_file) {
         let mode = if execute { "EXECUTE" } else { "DRY_RUN" };
         let _ = writeln!(
             file,
@@ -276,14 +304,16 @@ fn log_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::DROP_TTL_SECS;
+    use crate::ledger::{FileDescriptors, DROP_TTL_SECS};
 
     #[test]
     fn verify_safe_target_blocks_unsafe_paths() {
         let home = PathBuf::from("/Users/tester");
         assert!(verify_safe_target(&home.join("Library"), &home).is_err());
         assert!(verify_safe_target(&home.join("Library/Caches"), &home).is_err());
-        assert!(verify_safe_target(&home.join("Library/Keychains/login.keychain-db"), &home).is_err());
+        assert!(
+            verify_safe_target(&home.join("Library/Keychains/login.keychain-db"), &home).is_err()
+        );
         assert!(verify_safe_target(&home.join("Library/Caches/com.apple.Safari"), &home).is_err());
         assert!(verify_safe_target(&home.join("Desktop/important"), &home).is_err());
         assert!(verify_safe_target(&home.join("Library/Caches/com.deleted.app"), &home).is_ok());
@@ -298,17 +328,19 @@ mod tests {
         fs::write(cache_target.join("blob.bin"), vec![0u8; 256]).unwrap();
 
         let mut ledger = Ledger::default();
-        ledger.reconcile(1000, &[(cache_target.clone(), "com.ghost.expired".into(), 256)]);
+        ledger.reconcile(
+            1000,
+            &[(cache_target.clone(), "com.ghost.expired".into(), 256)],
+        );
         let owners = OwnerIndex::default();
+        let fds = FileDescriptors::resolve(&base, None);
 
-        // Dry run after 30h TTL
-        let audit_path = default_audit_path(&base);
         let after_ttl = 1000 + DROP_TTL_SECS;
         let dry = sweep(
             &mut ledger,
             &owners,
             &base,
-            &audit_path,
+            &fds.audit_file,
             after_ttl,
             SweepOptions {
                 execute: false,
@@ -320,12 +352,11 @@ mod tests {
         assert!(cache_target.exists(), "dry-run must never delete files");
         assert_eq!(ledger.quarantined.len(), 1);
 
-        // Execute after 30h TTL
         let exec = sweep(
             &mut ledger,
             &owners,
             &base,
-            &audit_path,
+            &fds.audit_file,
             after_ttl,
             SweepOptions {
                 execute: true,

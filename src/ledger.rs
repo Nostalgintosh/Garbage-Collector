@@ -1,53 +1,138 @@
-//**********************************************************************
-//* IDENTIFICATION DIVISION.
-//*   PROGRAM-ID.     TGCLEDGR.
-//*   VERSION.        y2026.1 SV v0.00.1.
-//*   REMARKS.        FLAT-FILE QUARANTINE LEDGER & 30-HOUR TTL ENGINE.
-//*
-//* ENVIRONMENT DIVISION.
-//*   INPUT-OUTPUT SECTION.
-//*     FILE-CONTROL.
-//*       SELECT LEDGER-FILE ASSIGN TO ~/Library/Application Support/tgc/ledger.tsv
-//*                          ORGANIZATION IS LINE SEQUENTIAL.
-//*
-//* DATA DIVISION.
-//*   FILE SECTION.
-//*     FD LEDGER-FILE.
-//*        01 REC-QUARANTINE  (Q | FIRST-SEEN | LAST-SEEN | BYTES | ID | PATH).
-//*        01 REC-PROTECTED   (P | ADDED-AT   | TARGET).
-//*   WORKING-STORAGE SECTION.
-//*     01 WS-DROP-TTL-SECS  PIC 9(6) VALUE 108000.
-//*
-//* PROCEDURE DIVISION.
-//*   1000-LOAD-LEDGER.
-//*   2000-SAVE-LEDGER-ATOMIC.
-//*   3000-RECONCILE-ENTRIES.
-//*   4000-EVALUATE-TTL.
-//**********************************************************************
+//! ======================================================================
+//! IDENTIFICATION DIVISION.
+//!   PROGRAM-ID:   TGC-LEDGER
+//!   VERSION:      y2026.1 SV v0.00.1 (0.1.0)
+//!   REMARKS:      FIXED-WIDTH FLAT-FILE LEDGER (`ledger.dat`),
+//!                 IGNORE LIST (`ignore.dat`), AND 30-HOUR TTL ENGINE.
+//!
+//! ENVIRONMENT DIVISION.
+//!   INPUT-OUTPUT SECTION.
+//!     FILE-CONTROL.
+//!       SELECT LEDGER-FILE ASSIGN TO "~/Library/Application Support/tgc/ledger.dat"
+//!                          ORGANIZATION IS LINE SEQUENTIAL.
+//!       SELECT IGNORE-FILE ASSIGN TO "~/Library/Application Support/tgc/ignore.dat"
+//!                          ORGANIZATION IS LINE SEQUENTIAL.
+//!
+//! DATA DIVISION.
+//!   FILE SECTION.
+//!     FD LEDGER-FILE.
+//!        01 LEDGER-RECORD.
+//!           05 STATUS-CODE      PIC X(01).   (* 'Q' = QUARANTINED, 'P' = PROTECTED *)
+//!           05 ORPHANED-EPOCH   PIC 9(10).   (* UNIX EPOCH FIRST SEEN DANGLING     *)
+//!           05 LAST-SEEN-EPOCH  PIC 9(10).   (* UNIX EPOCH LAST CHECKED            *)
+//!           05 SIZE-BYTES       PIC 9(15).   (* FOOTPRINT ON DISK IN BYTES         *)
+//!           05 IDENTIFIER       PIC X(64).   (* NORMALIZED BUNDLE ID OR APP NAME   *)
+//!           05 TARGET-PATH      PIC X(256).  (* ESCAPED FILESYSTEM PATH            *)
+//!   WORKING-STORAGE SECTION.
+//!     01 WS-DROP-TTL-SECS       PIC 9(06) VALUE 108000.
+//!
+//! PROCEDURE DIVISION.
+//!   1000-LOAD-LEDGER-FILE.
+//!   2000-SAVE-LEDGER-ATOMIC.
+//!   3000-LOAD-IGNORE-FILE.
+//!   4000-RECONCILE-RECORDS.
+//! ======================================================================
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 30-hour quarantine TTL in seconds (30 * 60 * 60).
+// ======================================================================
+// DATA DIVISION — WORKING-STORAGE SECTION
+// ======================================================================
+
+/// 30-hour quarantine TTL in seconds (`PIC 9(06) VALUE 108000`).
 pub const DROP_TTL_SECS: u64 = 108_000;
 
-const LEDGER_HEADER: &str = "# tgc-ledger v1";
+/// Fixed-width `ledger.dat` format header.
+const LEDGER_HEADER: &str = "# TGC-LEDGER-DAT V1 FIXED-WIDTH";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QuarantineEntry {
-    pub path: PathBuf,
-    pub identifier: String,
-    pub first_seen: u64,
-    pub last_seen: u64,
-    pub size_bytes: u64,
+/// Status code constants (`PIC X(01)`).
+pub const STATUS_QUARANTINED: u8 = b'Q';
+pub const STATUS_PROTECTED: u8 = b'P';
+
+/// ENVIRONMENT DIVISION — File Descriptors (`FD`) mapping logical mainframe
+/// DD names to concrete macOS filesystem paths.
+#[derive(Clone, Debug)]
+pub struct FileDescriptors {
+    /// `FD LEDGER-FILE` -> `~/Library/Application Support/tgc/ledger.dat`
+    pub ledger_file: PathBuf,
+    /// `FD AUDIT-FILE`  -> `~/Library/Application Support/tgc/audit.log`
+    pub audit_file: PathBuf,
+    /// `FD IGNORE-FILE` -> `~/Library/Application Support/tgc/ignore.dat`
+    pub ignore_file: PathBuf,
 }
 
-impl QuarantineEntry {
+impl FileDescriptors {
+    pub fn resolve(home: &Path, cli_ledger: Option<PathBuf>) -> Self {
+        let base_dir = home.join("Library").join("Application Support").join("tgc");
+
+        let ledger_file = cli_ledger
+            .or_else(|| std::env::var_os("TGC_DD_LEDGER").map(PathBuf::from))
+            .unwrap_or_else(|| base_dir.join("ledger.dat"));
+
+        let audit_file = std::env::var_os("TGC_DD_AUDIT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| base_dir.join("audit.log"));
+
+        let ignore_file = std::env::var_os("TGC_DD_IGNORE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| base_dir.join("ignore.dat"));
+
+        Self {
+            ledger_file,
+            audit_file,
+            ignore_file,
+        }
+    }
+}
+
+/// DATA DIVISION (`WORKING-STORAGE`) — Fixed-width record struct with explicit
+/// COBOL `PIC` field widths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LedgerRecord {
+    pub status: u8,           // PIC X(01) — b'Q' (Quarantined) or b'P' (Protected/'static)
+    pub orphaned_epoch: u64,  // PIC 9(10) — First observed dangling (or pinned) epoch
+    pub last_seen_epoch: u64, // PIC 9(10) — Most recent check epoch
+    pub size_bytes: u64,      // PIC 9(15) — Byte footprint on disk
+    pub identifier: String,   // PIC X(64) — Normalized bundle ID or app name
+    pub path: PathBuf,        // PIC X(256) — Target filesystem path (or protected target)
+}
+
+impl LedgerRecord {
+    pub fn new_quarantined(
+        path: PathBuf,
+        identifier: String,
+        orphaned_epoch: u64,
+        last_seen_epoch: u64,
+        size_bytes: u64,
+    ) -> Self {
+        Self {
+            status: STATUS_QUARANTINED,
+            orphaned_epoch,
+            last_seen_epoch,
+            size_bytes,
+            identifier,
+            path,
+        }
+    }
+
+    pub fn new_protected(target: String, added_epoch: u64) -> Self {
+        Self {
+            status: STATUS_PROTECTED,
+            orphaned_epoch: added_epoch,
+            last_seen_epoch: added_epoch,
+            size_bytes: 0,
+            identifier: target.clone(),
+            path: PathBuf::from(target),
+        }
+    }
+
     pub fn elapsed_secs(&self, now: u64) -> u64 {
-        now.saturating_sub(self.first_seen)
+        now.saturating_sub(self.orphaned_epoch)
     }
 
     pub fn remaining_secs(&self, now: u64) -> u64 {
@@ -57,110 +142,227 @@ impl QuarantineEntry {
     pub fn is_expired(&self, now: u64) -> bool {
         self.elapsed_secs(now) >= DROP_TTL_SECS
     }
+
+    /// Formats the record using COBOL fixed-width `PIC` columns:
+    /// `X(01) 9(10) 9(10) 9(15) X(64) | PATH`
+    pub fn to_fixed_line(&self) -> String {
+        let status_ch = self.status as char;
+        let id_esc = escape_field(&self.identifier);
+        let path_esc = escape_field(&self.path.to_string_lossy());
+        format!(
+            "{status_ch} {:010} {:010} {:015} {:<64} | {path_esc}",
+            self.orphaned_epoch, self.last_seen_epoch, self.size_bytes, id_esc
+        )
+    }
+
+    /// Strictly parses a fixed-width `LedgerRecord` line; returns an error on
+    /// any corruption so callers can emit JCL `RC = 12`.
+    pub fn from_fixed_line(line: &str, line_no: usize) -> Result<Self, LedgerError> {
+        let (fixed_head, raw_path) = line.split_once(" | ").ok_or_else(|| {
+            LedgerError::Corrupted {
+                line: line_no,
+                detail: "missing ` | ` path delimiter".to_string(),
+            }
+        })?;
+
+        // Fixed numeric prefix is strictly 40 bytes:
+        // [0..1] status (PIC X(01))
+        // [1..2] ' '
+        // [2..12] orphaned_epoch (PIC 9(10))
+        // [12..13] ' '
+        // [13..23] last_seen_epoch (PIC 9(10))
+        // [23..24] ' '
+        // [24..39] size_bytes (PIC 9(15))
+        // [39..40] ' '
+        // [40..] identifier (PIC X(64), space-padded)
+        if fixed_head.len() < 41 {
+            return Err(LedgerError::Corrupted {
+                line: line_no,
+                detail: format!("record too short ({} bytes, expected >= 41)", fixed_head.len()),
+            });
+        }
+
+        let bytes = fixed_head.as_bytes();
+        let status = bytes[0];
+        if status != STATUS_QUARANTINED && status != STATUS_PROTECTED {
+            return Err(LedgerError::Corrupted {
+                line: line_no,
+                detail: format!("invalid status byte `{}` (expected Q or P)", status as char),
+            });
+        }
+        if bytes[1] != b' ' || bytes[12] != b' ' || bytes[23] != b' ' || bytes[39] != b' ' {
+            return Err(LedgerError::Corrupted {
+                line: line_no,
+                detail: "misaligned fixed-width PIC columns".to_string(),
+            });
+        }
+
+        let orphaned_epoch = fixed_head[2..12].parse::<u64>().map_err(|_| {
+            LedgerError::Corrupted {
+                line: line_no,
+                detail: "invalid PIC 9(10) orphaned_epoch".to_string(),
+            }
+        })?;
+        let last_seen_epoch = fixed_head[13..23].parse::<u64>().map_err(|_| {
+            LedgerError::Corrupted {
+                line: line_no,
+                detail: "invalid PIC 9(10) last_seen_epoch".to_string(),
+            }
+        })?;
+        let size_bytes = fixed_head[24..39].parse::<u64>().map_err(|_| {
+            LedgerError::Corrupted {
+                line: line_no,
+                detail: "invalid PIC 9(15) size_bytes".to_string(),
+            }
+        })?;
+
+        let identifier = unescape_field(fixed_head[40..].trim_end());
+        let path_str = unescape_field(raw_path);
+        if path_str.is_empty() {
+            return Err(LedgerError::Corrupted {
+                line: line_no,
+                detail: "empty target path".to_string(),
+            });
+        }
+
+        Ok(Self {
+            status,
+            orphaned_epoch,
+            last_seen_epoch,
+            size_bytes,
+            identifier,
+            path: PathBuf::from(path_str),
+        })
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProtectedEntry {
-    pub target: String,
-    pub added_at: u64,
+#[derive(Debug)]
+pub enum LedgerError {
+    Io(io::Error),
+    Corrupted { line: usize, detail: String },
+}
+
+impl fmt::Display for LedgerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LedgerError::Io(e) => write!(f, "I/O error: {e}"),
+            LedgerError::Corrupted { line, detail } => {
+                write!(f, "ledger.dat corruption at line {line}: {detail}")
+            }
+        }
+    }
+}
+
+impl From<io::Error> for LedgerError {
+    fn from(value: io::Error) -> Self {
+        LedgerError::Io(value)
+    }
 }
 
 #[derive(Default, Debug)]
 pub struct ReconcileReport {
-    pub newly_quarantined: Vec<QuarantineEntry>,
-    pub still_quarantined: Vec<QuarantineEntry>,
-    pub resurrected: Vec<QuarantineEntry>,
+    pub newly_quarantined: Vec<LedgerRecord>,
+    pub still_quarantined: Vec<LedgerRecord>,
+    pub resurrected: Vec<LedgerRecord>,
 }
 
 #[derive(Default, Debug)]
 pub struct Ledger {
-    pub quarantined: BTreeMap<PathBuf, QuarantineEntry>,
-    pub protected: BTreeMap<String, ProtectedEntry>,
+    pub quarantined: BTreeMap<PathBuf, LedgerRecord>,
+    pub protected: BTreeMap<String, LedgerRecord>,
+    pub external_ignores: BTreeSet<String>,
 }
 
-impl Ledger {
-    pub fn default_path(home: &Path) -> PathBuf {
-        home.join("Library")
-            .join("Application Support")
-            .join("tgc")
-            .join("ledger.tsv")
-    }
+// ======================================================================
+// PROCEDURE DIVISION
+// ======================================================================
 
-    pub fn load(path: &Path) -> io::Result<Self> {
+impl Ledger {
+    /// 1000-LOAD-LEDGER-FILE
+    pub fn load(path: &Path) -> Result<Self, LedgerError> {
         if !path.exists() {
             return Ok(Self::default());
         }
         let content = fs::read_to_string(path)?;
         let mut ledger = Self::default();
+        let mut saw_header = false;
 
-        for line in content.lines() {
+        for (idx, line) in content.lines().enumerate() {
+            let line_no = idx + 1;
             let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+            if trimmed.is_empty() {
                 continue;
             }
-            let parts: Vec<&str> = line.split('\t').collect();
-            match parts.first().copied() {
-                Some("Q") if parts.len() == 6 => {
-                    let first_seen = parts[1].parse::<u64>().unwrap_or(0);
-                    let last_seen = parts[2].parse::<u64>().unwrap_or(first_seen);
-                    let size_bytes = parts[3].parse::<u64>().unwrap_or(0);
-                    let identifier = unescape_field(parts[4]);
-                    let entry_path = PathBuf::from(unescape_field(parts[5]));
-                    ledger.quarantined.insert(
-                        entry_path.clone(),
-                        QuarantineEntry {
-                            path: entry_path,
-                            identifier,
-                            first_seen,
-                            last_seen,
-                            size_bytes,
-                        },
-                    );
+            if trimmed.starts_with('#') {
+                if trimmed == LEDGER_HEADER {
+                    saw_header = true;
                 }
-                Some("P") if parts.len() == 3 => {
-                    let added_at = parts[1].parse::<u64>().unwrap_or(0);
-                    let target = unescape_field(parts[2]);
-                    ledger
-                        .protected
-                        .insert(target.clone(), ProtectedEntry { target, added_at });
-                }
-                _ => {
-                    // Ignore malformed/future lines gracefully.
-                }
+                continue;
             }
+
+            if !saw_header {
+                return Err(LedgerError::Corrupted {
+                    line: line_no,
+                    detail: "missing or invalid TGC-LEDGER-DAT header".to_string(),
+                });
+            }
+
+            let record = LedgerRecord::from_fixed_line(line, line_no)?;
+            match record.status {
+                STATUS_QUARANTINED => {
+                    ledger.quarantined.insert(record.path.clone(), record);
+                }
+                STATUS_PROTECTED => {
+                    ledger.protected.insert(record.identifier.clone(), record);
+                }
+                _ => {}
+            }
+        }
+
+        if !content.trim().is_empty() && !saw_header {
+            return Err(LedgerError::Corrupted {
+                line: 1,
+                detail: "ledger.dat does not contain a valid header".to_string(),
+            });
         }
 
         Ok(ledger)
     }
 
-    pub fn save(&self, path: &Path) -> io::Result<()> {
+    /// 3000-LOAD-IGNORE-FILE — Loads optional line-oriented patterns from `FD IGNORE-FILE`.
+    pub fn load_ignore_file(&mut self, path: &Path) -> io::Result<usize> {
+        if !path.exists() {
+            return Ok(0);
+        }
+        let content = fs::read_to_string(path)?;
+        let mut count = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if self.external_ignores.insert(trimmed.to_string()) {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// 2000-SAVE-LEDGER-ATOMIC — Atomic write to sibling `.tmp`, `sync_all()`, and `rename()`.
+    pub fn save(&self, path: &Path) -> Result<(), LedgerError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
 
-        let tmp_path = path.with_extension("tsv.tmp");
+        let tmp_path = path.with_extension("dat.tmp");
         let mut file = File::create(&tmp_path)?;
         writeln!(file, "{LEDGER_HEADER}")?;
 
-        for entry in self.protected.values() {
-            writeln!(
-                file,
-                "P\t{}\t{}",
-                entry.added_at,
-                escape_field(&entry.target)
-            )?;
+        for record in self.protected.values() {
+            writeln!(file, "{}", record.to_fixed_line())?;
         }
-
-        for entry in self.quarantined.values() {
-            writeln!(
-                file,
-                "Q\t{}\t{}\t{}\t{}\t{}",
-                entry.first_seen,
-                entry.last_seen,
-                entry.size_bytes,
-                escape_field(&entry.identifier),
-                escape_field(&entry.path.to_string_lossy()),
-            )?;
+        for record in self.quarantined.values() {
+            writeln!(file, "{}", record.to_fixed_line())?;
         }
 
         file.sync_all()?;
@@ -178,7 +380,7 @@ impl Ledger {
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
 
-        for target in self.protected.keys() {
+        for target in self.protected.keys().chain(self.external_ignores.iter()) {
             let expanded = expand_tilde(target, home);
             let target_lower = expanded.to_ascii_lowercase();
             if target_lower == path_lower
@@ -194,16 +396,8 @@ impl Ledger {
     }
 
     pub fn protect(&mut self, target: String, now: u64, home: &Path) -> (bool, usize) {
-        let inserted = self
-            .protected
-            .insert(
-                target.clone(),
-                ProtectedEntry {
-                    target: target.clone(),
-                    added_at: now,
-                },
-            )
-            .is_none();
+        let record = LedgerRecord::new_protected(target.clone(), now);
+        let inserted = self.protected.insert(target, record).is_none();
 
         let to_remove: Vec<PathBuf> = self
             .quarantined
@@ -223,6 +417,7 @@ impl Ledger {
         self.protected.remove(target).is_some()
     }
 
+    /// 4000-RECONCILE-RECORDS
     pub fn reconcile(
         &mut self,
         now: u64,
@@ -234,20 +429,20 @@ impl Ledger {
         for (path, identifier, size_bytes) in dangling {
             seen_now.insert(path.clone());
             if let Some(existing) = self.quarantined.get_mut(path) {
-                existing.last_seen = now;
+                existing.last_seen_epoch = now;
                 existing.size_bytes = *size_bytes;
                 existing.identifier = identifier.clone();
                 report.still_quarantined.push(existing.clone());
             } else {
-                let entry = QuarantineEntry {
-                    path: path.clone(),
-                    identifier: identifier.clone(),
-                    first_seen: now,
-                    last_seen: now,
-                    size_bytes: *size_bytes,
-                };
-                self.quarantined.insert(path.clone(), entry.clone());
-                report.newly_quarantined.push(entry);
+                let record = LedgerRecord::new_quarantined(
+                    path.clone(),
+                    identifier.clone(),
+                    now,
+                    now,
+                    *size_bytes,
+                );
+                self.quarantined.insert(path.clone(), record.clone());
+                report.newly_quarantined.push(record);
             }
         }
 
@@ -259,8 +454,8 @@ impl Ledger {
             .collect();
 
         for p in gone {
-            if let Some(entry) = self.quarantined.remove(&p) {
-                report.resurrected.push(entry);
+            if let Some(record) = self.quarantined.remove(&p) {
+                report.resurrected.push(record);
             }
         }
 
@@ -293,6 +488,7 @@ fn escape_field(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
+            '|' => out.push_str("\\p"),
             other => out.push(other),
         }
     }
@@ -308,6 +504,7 @@ fn unescape_field(s: &str) -> String {
                 Some('t') => out.push('\t'),
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
+                Some('p') => out.push('|'),
                 Some('\\') => out.push('\\'),
                 Some(other) => {
                     out.push('\\');
@@ -328,23 +525,54 @@ mod tests {
 
     #[test]
     fn ttl_math_enforces_30_hours() {
-        let entry = QuarantineEntry {
-            path: PathBuf::from("/Users/test/Library/Caches/com.example.foo"),
-            identifier: "com.example.foo".to_string(),
-            first_seen: 1_000_000,
-            last_seen: 1_000_000,
-            size_bytes: 4096,
-        };
-        assert!(!entry.is_expired(1_000_000));
-        assert_eq!(entry.remaining_secs(1_000_000), 108_000);
-        assert!(!entry.is_expired(1_000_000 + 107_999));
-        assert_eq!(entry.remaining_secs(1_000_000 + 107_999), 1);
-        assert!(entry.is_expired(1_000_000 + 108_000));
-        assert_eq!(entry.remaining_secs(1_000_000 + 108_000), 0);
+        let rec = LedgerRecord::new_quarantined(
+            PathBuf::from("/Users/test/Library/Caches/com.example.foo"),
+            "com.example.foo".to_string(),
+            1_000_000,
+            1_000_000,
+            4096,
+        );
+        assert!(!rec.is_expired(1_000_000));
+        assert_eq!(rec.remaining_secs(1_000_000), 108_000);
+        assert!(!rec.is_expired(1_000_000 + 107_999));
+        assert_eq!(rec.remaining_secs(1_000_000 + 107_999), 1);
+        assert!(rec.is_expired(1_000_000 + 108_000));
+        assert_eq!(rec.remaining_secs(1_000_000 + 108_000), 0);
     }
 
     #[test]
-    fn reconcile_preserves_first_seen_and_resurrects() {
+    fn fixed_width_record_roundtrips_and_detects_corruption() {
+        let rec = LedgerRecord::new_quarantined(
+            PathBuf::from("/Users/test/Library/Caches/App | Special"),
+            "App | Special".to_string(),
+            1_764_718_800,
+            1_764_719_900,
+            9_876_543,
+        );
+        let line = rec.to_fixed_line();
+        assert!(line.starts_with("Q 1764718800 1764719900 000000009876543 "));
+        let parsed = LedgerRecord::from_fixed_line(&line, 2).unwrap();
+        assert_eq!(parsed, rec);
+
+        // Corrupt status byte -> LedgerError::Corrupted (maps to RC = 12)
+        let bad_line = line.replacen('Q', "Z", 1);
+        assert!(matches!(
+            LedgerRecord::from_fixed_line(&bad_line, 2),
+            Err(LedgerError::Corrupted { line: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn corrupt_ledger_file_returns_corrupted_error() {
+        let tmp = std::env::temp_dir().join(format!("tgc_corrupt_{}.dat", std::process::id()));
+        fs::write(&tmp, "GARBAGE NOT A VALID LEDGER\n").unwrap();
+        let res = Ledger::load(&tmp);
+        assert!(matches!(res, Err(LedgerError::Corrupted { .. })));
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn reconcile_preserves_orphaned_epoch_and_resurrects() {
         let mut ledger = Ledger::default();
         let p1 = PathBuf::from("/Users/test/Library/Caches/com.a.one");
         let p2 = PathBuf::from("/Users/test/Library/Caches/com.b.two");
@@ -359,20 +587,23 @@ mod tests {
         assert_eq!(r1.newly_quarantined.len(), 2);
         assert!(r1.resurrected.is_empty());
 
-        // Second check: p1 still dangling, p2 regained an owner
         let r2 = ledger.reconcile(2000, &[(p1.clone(), "com.a.one".into(), 150)]);
         assert!(r2.newly_quarantined.is_empty());
         assert_eq!(r2.still_quarantined.len(), 1);
-        assert_eq!(r2.still_quarantined[0].first_seen, 1000);
-        assert_eq!(r2.still_quarantined[0].last_seen, 2000);
+        assert_eq!(r2.still_quarantined[0].orphaned_epoch, 1000);
+        assert_eq!(r2.still_quarantined[0].last_seen_epoch, 2000);
         assert_eq!(r2.still_quarantined[0].size_bytes, 150);
         assert_eq!(r2.resurrected.len(), 1);
         assert_eq!(r2.resurrected[0].path, p2);
     }
 
     #[test]
-    fn roundtrip_save_and_load() {
-        let tmp = std::env::temp_dir().join(format!("tgc_ledger_test_{}.tsv", std::process::id()));
+    fn roundtrip_save_load_and_ignore_file() {
+        let pid = std::process::id();
+        let ledger_tmp = std::env::temp_dir().join(format!("tgc_ledger_test_{pid}.dat"));
+        let ignore_tmp = std::env::temp_dir().join(format!("tgc_ignore_test_{pid}.dat"));
+        fs::write(&ignore_tmp, "# Ignore comment\ncom.vendor.ignored\n").unwrap();
+
         let mut ledger = Ledger::default();
         let home = PathBuf::from("/Users/test");
         ledger.protect("com.keep.me".into(), 500, &home);
@@ -384,15 +615,22 @@ mod tests {
                 1234,
             )],
         );
-        ledger.save(&tmp).unwrap();
+        ledger.save(&ledger_tmp).unwrap();
 
-        let loaded = Ledger::load(&tmp).unwrap();
+        let mut loaded = Ledger::load(&ledger_tmp).unwrap();
+        assert_eq!(loaded.load_ignore_file(&ignore_tmp).unwrap(), 1);
+        assert!(loaded.is_protected(
+            Path::new("/Users/test/Library/Caches/com.vendor.ignored"),
+            "com.vendor.ignored",
+            &home
+        ));
         assert_eq!(loaded.protected.len(), 1);
         assert_eq!(loaded.quarantined.len(), 1);
         let q = loaded.quarantined.values().next().unwrap();
         assert_eq!(q.identifier, "App With\tTab");
         assert_eq!(q.size_bytes, 1234);
 
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&ledger_tmp);
+        let _ = fs::remove_file(&ignore_tmp);
     }
 }

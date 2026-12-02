@@ -1,19 +1,19 @@
-//**********************************************************************
-//* IDENTIFICATION DIVISION.
-//*   PROGRAM-ID.     TGCCLI.
-//*   VERSION.        y2026.1 SV v0.00.1.
-//*   REMARKS.        ZERO-DEPENDENCY STD::ENV::ARGS PARM PARSER.
-//*
-//* DATA DIVISION.
-//*   WORKING-STORAGE SECTION.
-//*     01 WS-VERSION  PIC X(20) VALUE "y2026.1 SV v0.00.1".
-//*     01 WS-COMMAND  (CHECK | STATUS | SWEEP | PROTECT | HELP | VERSION).
-//*
-//* PROCEDURE DIVISION.
-//*   1000-PARSE-ENV.
-//*   2000-PARSE-SUBCOMMAND.
-//*   3000-FORMAT-USAGE.
-//**********************************************************************
+//! ======================================================================
+//! IDENTIFICATION DIVISION.
+//!   PROGRAM-ID:   TGC-CLI
+//!   VERSION:      y2026.1 SV v0.00.1 (0.1.0)
+//!   REMARKS:      ZERO-DEPENDENCY `std::env::args` PARM PARSER.
+//!
+//! DATA DIVISION.
+//!   WORKING-STORAGE SECTION.
+//!     01 WS-VERSION   PIC X(20) VALUE "y2026.1 SV v0.00.1".
+//!     01 WS-COMMAND   (CHECK | STATUS | SWEEP | PROTECT | HELP | VERSION).
+//!
+//! PROCEDURE DIVISION.
+//!   1000-PARSE-ENV.
+//!   2000-PARSE-SUBCOMMAND.
+//!   3000-FORMAT-USAGE.
+//! ======================================================================
 
 use std::path::PathBuf;
 
@@ -63,11 +63,13 @@ impl CliError {
     }
 }
 
+/// 1000-PARSE-ENV
 pub fn parse_env() -> Result<Cli, CliError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     parse_args(&args)
 }
 
+/// 2000-PARSE-SUBCOMMAND
 pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
     let mut no_color = false;
     let mut ledger_path: Option<PathBuf> = None;
@@ -85,7 +87,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
                 let next = args.get(i + 1).ok_or_else(|| {
                     CliError::new(
                         "missing value for `--ledger`",
-                        Some("usage: --ledger <path/to/ledger.tsv>".to_string()),
+                        Some("usage: --ledger <path/to/ledger.dat>".to_string()),
                     )
                 })?;
                 ledger_path = Some(PathBuf::from(next));
@@ -96,7 +98,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
                 if val.is_empty() {
                     return Err(CliError::new(
                         "empty value for `--ledger=`",
-                        Some("usage: --ledger <path/to/ledger.tsv>".to_string()),
+                        Some("usage: --ledger <path/to/ledger.dat>".to_string()),
                     ));
                 }
                 ledger_path = Some(PathBuf::from(val));
@@ -246,17 +248,18 @@ fn parse_protect(args: &[String]) -> Result<Command, CliError> {
     })
 }
 
+/// 3000-FORMAT-USAGE
 pub fn usage_text() -> String {
     format!(
         "\
 The Garbage Collector (tgc) {VERSION} — macOS Edition
-Treats ~/Library metadata like Rust's ownership model with a 30-hour drop delay.
+PROGRAM-ID: TGC-MAC | Rust ownership model + 30-hour drop TTL + JCL RC codes.
 
 USAGE:
     tgc [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
-    check      Index installed owners, scan ~/Library, and update quarantine ledger
+    check      Index installed owners, scan ~/Library, and update ledger.dat
     status     Inspect quarantined references, remaining 30-hour TTL, and protected rules
     sweep      Drop expired dangling references (defaults to --dry-run)
     protect    Pin a path, bundle ID, or app name with `'static` lifetime
@@ -272,11 +275,17 @@ PROTECT OPTIONS:
     --remove   Unpin a previously protected target
 
 GLOBAL OPTIONS:
-    --verbose, -v        Show detailed owner/scanner diagnostics
+    --verbose, -v        Show detailed owner/scanner/partial-error diagnostics
     --no-color           Disable ANSI terminal colors
-    --ledger <PATH>      Override default ledger file path
+    --ledger <PATH>      Override FD LEDGER-FILE path (or set TGC_DD_LEDGER)
     -h, --help           Print help information
-    -V, --version        Print version information"
+    -V, --version        Print version information
+
+JCL RETURN CODES (EXIT STATUS):
+    00  Clean run; zero dangling references found
+    04  Warning; dangling references detected or quarantined (30-hour TTL active)
+    08  Partial error; permission denied or unreadable Info.plist
+    12  Severe error; ledger.dat corruption, failed atomic write, or invalid args"
     )
 }
 
@@ -340,8 +349,8 @@ mod tests {
 
     #[test]
     fn global_ledger_flag_works() {
-        let cli = parse_args(&s(&["--ledger", "/tmp/test.tsv", "status", "-v"])).unwrap();
-        assert_eq!(cli.ledger_path, Some(PathBuf::from("/tmp/test.tsv")));
+        let cli = parse_args(&s(&["--ledger", "/tmp/test.dat", "status", "-v"])).unwrap();
+        assert_eq!(cli.ledger_path, Some(PathBuf::from("/tmp/test.dat")));
         assert_eq!(cli.command, Command::Status { verbose: true });
     }
 }

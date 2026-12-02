@@ -1,29 +1,41 @@
-//**********************************************************************
-//* IDENTIFICATION DIVISION.
-//*   PROGRAM-ID.     TGCDIAG.
-//*   VERSION.        y2026.1 SV v0.00.1.
-//*   REMARKS.        RUSTC-STYLE DIAGNOSTICS & SYSOUT REPORT FORMATTER.
-//*
-//* DATA DIVISION.
-//*   WORKING-STORAGE SECTION.
-//*     01 WS-DIAG-LEVEL  (ERROR | WARNING | INFO).
-//*     01 WS-PRINTER     (COLOR-ENABLED-FLAG).
-//*
-//* PROCEDURE DIVISION.
-//*   1000-EMIT-DIAGNOSTIC.
-//*   2000-RENDER-REPORT-LINE.
-//*   3000-FORMAT-BYTES-AND-TTL.
-//**********************************************************************
+//! ======================================================================
+//! IDENTIFICATION DIVISION.
+//!   PROGRAM-ID:   TGC-DIAG
+//!   VERSION:      y2026.1 SV v0.00.1 (0.1.0)
+//!   REMARKS:      RUSTC-STYLE DIAGNOSTICS & `SYSPRINT` BATCH SUMMARY TABLE.
+//!
+//! DATA DIVISION.
+//!   WORKING-STORAGE SECTION.
+//!     01 WS-DIAG-LEVEL      (ERROR | WARNING | INFO).
+//!     01 WS-SYSPRINT-REPORT (ROOTS, SCANNED, ORPHANS, SWEPT, FINAL-RC).
+//!
+//! PROCEDURE DIVISION.
+//!   1000-EMIT-DIAGNOSTIC.
+//!   2000-RENDER-DIAGNOSTIC.
+//!   3000-EMIT-SYSPRINT-SUMMARY.
+//! ======================================================================
 
 use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
+
+use crate::cli::VERSION;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
     Error,
     Warning,
     Info,
+}
+
+/// DATA DIVISION — `SYSPRINT` Job Summary counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SysprintSummary {
+    pub roots_indexed: usize,   // PIC 9(08)
+    pub targets_scanned: usize, // PIC 9(08)
+    pub orphans_tracked: usize, // PIC 9(08)
+    pub items_swept: usize,     // PIC 9(08)
+    pub final_rc: u8,           // PIC 9(02) — 00, 04, 08, 12
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -81,7 +93,6 @@ impl Printer {
         self.style("1;34", text)
     }
 
-    /// Prints a rustc-style status line, e.g. `   Checking ~/Library (42 owners indexed)`
     pub fn status(&self, verb: &str, detail: &str) {
         let padded = format!("{verb:>12}");
         println!("{} {}", self.green_bold(&padded), detail);
@@ -92,6 +103,7 @@ impl Printer {
         println!("{} {}", self.yellow_bold(&padded), detail);
     }
 
+    /// 1000-EMIT-DIAGNOSTIC
     pub fn emit(&self, diag: &Diagnostic) {
         let mut out: Box<dyn Write> = if diag.level == Level::Error {
             Box::new(io::stderr())
@@ -101,6 +113,7 @@ impl Printer {
         let _ = write!(out, "{}", self.render(diag));
     }
 
+    /// 2000-RENDER-DIAGNOSTIC
     pub fn render(&self, diag: &Diagnostic) -> String {
         let mut buf = String::new();
 
@@ -114,7 +127,7 @@ impl Printer {
             let code_str = match diag.level {
                 Level::Error => self.red_bold(&format!("[{code}]")),
                 Level::Warning => self.yellow_bold(&format!("[{code}]")),
-                _ => self.cyan_bold(&format!("[{code}]")),
+                Level::Info => self.cyan_bold(&format!("[{code}]")),
             };
             buf.push_str(&format!(
                 "{}{}: {}\n",
@@ -147,6 +160,44 @@ impl Printer {
         }
 
         buf
+    }
+
+    /// 3000-EMIT-SYSPRINT-SUMMARY — Tabular `SYSPRINT` batch job summary to `stdout`.
+    pub fn render_sysprint(&self, s: &SysprintSummary) -> String {
+        let rc_text = format!("{:02}", s.final_rc);
+        let rc_display = match s.final_rc {
+            0 => self.green_bold(&format!("{rc_text:>20}")),
+            4 => self.yellow_bold(&format!("{rc_text:>20}")),
+            _ => self.red_bold(&format!("{rc_text:>20}")),
+        };
+
+        let border = "+------------------------------------------+----------------------+";
+        format!(
+            "\n{border}\n\
+             | {:<40} | {:>20} |\n\
+             {border}\n\
+             | {:<40} | {:>20} |\n\
+             | {:<40} | {:>20} |\n\
+             | {:<40} | {:>20} |\n\
+             | {:<40} | {:>20} |\n\
+             | {:<40} | {rc_display} |\n\
+             {border}\n",
+            "SYSPRINT - TGC-MAC JOB SUMMARY",
+            VERSION,
+            "ROOTS INDEXED",
+            s.roots_indexed,
+            "TARGETS SCANNED",
+            s.targets_scanned,
+            "ORPHANS TRACKED",
+            s.orphans_tracked,
+            "ITEMS SWEPT",
+            s.items_swept,
+            "FINAL CONDITION CODE (RC)",
+        )
+    }
+
+    pub fn emit_sysprint(&self, s: &SysprintSummary) {
+        print!("{}", self.render_sysprint(s));
     }
 }
 
@@ -269,5 +320,24 @@ mod tests {
         assert!(rendered.contains("--> ~/Library/Caches/com.example.ghost"));
         assert!(rendered.contains("= note: zero active owners"));
         assert!(rendered.contains("= help: run `tgc protect com.example.ghost`"));
+    }
+
+    #[test]
+    fn renders_sysprint_table_with_all_required_rows() {
+        let p = Printer::plain();
+        let table = p.render_sysprint(&SysprintSummary {
+            roots_indexed: 2291,
+            targets_scanned: 842,
+            orphans_tracked: 12,
+            items_swept: 3,
+            final_rc: 4,
+        });
+        assert!(table.contains("ROOTS INDEXED"));
+        assert!(table.contains("TARGETS SCANNED"));
+        assert!(table.contains("ORPHANS TRACKED"));
+        assert!(table.contains("ITEMS SWEPT"));
+        assert!(table.contains("FINAL CONDITION CODE (RC)"));
+        assert!(table.contains("2291"));
+        assert!(table.contains("04"));
     }
 }
