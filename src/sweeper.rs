@@ -1,10 +1,11 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SWEEPER
-//!   VERSION:      y2026.1 SV v0.00.3-alpha
+//!   VERSION:      y2026.1 SV v0.00.4-alpha
 //!   REMARKS:      ARCHIVE-BEFORE-PURGE (`.tar.gz` COMPACTION VIA NATIVE
-//!                 `/usr/bin/tar`), FLAT `~/.tgc_trash/manifest.dat`,
-//!                 TWO-TIER 7-DAY PURGE, LSOF CHECKS, AND TGC-GUARD LOCKS.
+//!                 `/usr/bin/tar`), GOOGLE DRIVE BACKUP GATE (`step_4350`),
+//!                 FLAT `~/.tgc_trash/manifest.dat`, TWO-TIER 7-DAY PURGE,
+//!                 LSOF CHECKS, AND TGC-GUARD LOCKS.
 //!
 //! ENVIRONMENT DIVISION.
 //!   INPUT-OUTPUT SECTION.
@@ -33,6 +34,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use crate::backup;
 use crate::guard;
 use crate::ledger::{Ledger, LedgerRecord};
 use crate::roots::OwnerIndex;
@@ -41,11 +43,13 @@ use crate::scanner::{is_safelisted, SCAN_CATEGORIES};
 /// Additional 7-day retention inside `~/.tgc_trash/` before permanent purge (`604_800` s).
 pub const TRASH_PURGE_TTL_SECS: u64 = 7 * 24 * 3600;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct SweepOptions {
     pub execute: bool,
     pub force: bool,
     pub check_lsof: bool,
+    pub require_backup: bool,
+    pub rclone_remote: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -78,13 +82,17 @@ pub struct PurgeReport {
     pub errors: Vec<(PathBuf, String)>,
 }
 
-/// STEP 4300: COMPACT EXPIRED TARGET TO `.tar.gz` BEFORE REMOVAL
-/// Uses native macOS `/usr/bin/tar` (zero crates), appends `<ARCHIVE>|<ORIG_PATH>`
-/// to `~/.tgc_trash/manifest.dat`, and only deletes the original after archiving succeeds.
+/// STEP 4300: COMPACT EXPIRED TARGET TO `.tar.gz`, BACKUP TO GOOGLE DRIVE (`STEP 4350`),
+/// APPEND FLAT `manifest.dat`, AND ONLY THEN REMOVE ORIGINAL.
+/// If Google Drive backup fails (and `require_backup` is true), returns `Err(12)` and
+/// leaves the original folder 100% untouched on disk.
 pub fn step_4300_compact_and_drop(
     locked_target: &Path,
     trash_dir: &Path,
+    home_dir: &Path,
     timestamp: u64,
+    require_backup: bool,
+    rclone_remote: Option<&str>,
 ) -> Result<(String, u64), u8> {
     fs::create_dir_all(trash_dir).map_err(|_| guard::RC_SEVERE)?;
 
@@ -111,7 +119,7 @@ pub fn step_4300_compact_and_drop(
         }
     }
 
-    // Compress using native macOS tar (-C preserves relative folder/file name cleanly)
+    // 1. Compress using native macOS tar (-C preserves relative folder/file name cleanly)
     let status = Command::new("/usr/bin/tar")
         .args(["-czf"])
         .arg(&archive_path)
@@ -136,9 +144,19 @@ pub fn step_4300_compact_and_drop(
         return Err(guard::RC_SEVERE);
     }
 
+    // 2. STEP 4350: Backup to Google Drive (HARD GATE — aborts deletion on error)
+    if require_backup {
+        if let Err(rc) =
+            backup::step_4350_backup_to_gdrive(&archive_path, home_dir, rclone_remote)
+        {
+            let _ = fs::remove_file(&archive_path);
+            return Err(rc);
+        }
+    }
+
     let archive_bytes = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
 
-    // Append `<ARCHIVE_FILENAME>|<ORIGINAL_ABS_PATH>` to flat `~/.tgc_trash/manifest.dat`
+    // 3. Append `<ARCHIVE_FILENAME>|<ORIGINAL_ABS_PATH>` to flat `~/.tgc_trash/manifest.dat`
     let manifest_path = trash_dir.join("manifest.dat");
     let mut manifest = OpenOptions::new()
         .create(true)
@@ -149,7 +167,7 @@ pub fn step_4300_compact_and_drop(
         .map_err(|_| guard::RC_SEVERE)?;
     let _ = manifest.sync_all();
 
-    // Only delete original after archive and manifest append succeed
+    // 4. Only delete original AFTER compaction + Drive backup + manifest append succeed
     if locked_target.is_dir() {
         fs::remove_dir_all(locked_target).map_err(|_| 8u8)?;
     } else {
@@ -315,8 +333,15 @@ pub fn sweep(
 
         let live_bytes = guard::dir_size_bytes(&locked_path);
 
-        // STEP 4300: COMPACT TO .tar.gz, APPEND manifest.dat, AND DROP ORIGINAL
-        match step_4300_compact_and_drop(&locked_path, trash_dir, now) {
+        // STEP 4300 + 4350: COMPACT TO .tar.gz, BACKUP TO GDRIVE, APPEND manifest.dat, AND DROP
+        match step_4300_compact_and_drop(
+            &locked_path,
+            trash_dir,
+            home,
+            now,
+            opts.require_backup,
+            opts.rclone_remote.as_deref(),
+        ) {
             Ok((archive_name, archive_bytes)) => {
                 report.manifest_path = Some(trash_dir.join("manifest.dat"));
                 report.bytes_archived = report.bytes_archived.saturating_add(archive_bytes);
@@ -627,6 +652,10 @@ mod tests {
     fn sweep_compacts_flat_manifest_restores_and_purges_after_7_days() {
         let base = std::env::temp_dir().join(format!("tgc_flat_manifest_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
+        // Simulate macOS Google Drive for Desktop mount so STEP 4350 runs end-to-end
+        let gdrive_mount = base.join("Library/CloudStorage/GoogleDrive-example/My Drive");
+        fs::create_dir_all(&gdrive_mount).unwrap();
+
         let cache_target = base.join("Library/Caches/com.ghost.expired");
         fs::create_dir_all(&cache_target).unwrap();
         let payload = "INFO: cached orphan log entry\n".repeat(400);
@@ -642,7 +671,7 @@ mod tests {
         ledger.save(&fds.ledger_file).unwrap();
         let after_ttl = 1000 + DROP_TTL_SECS;
 
-        // 1. Execute compacts into flat `~/.tgc_trash/<ts>_com.ghost.expired.tar.gz` + `manifest.dat`
+        // 1. Execute compacts, backs up to Google Drive mount, writes manifest.dat, and removes original
         let exec = sweep(
             &mut ledger,
             &owners,
@@ -654,6 +683,8 @@ mod tests {
                 execute: true,
                 force: false,
                 check_lsof: false,
+                require_backup: true,
+                rclone_remote: None,
             },
         );
         ledger.save(&fds.ledger_file).unwrap();
@@ -664,6 +695,10 @@ mod tests {
         assert!(exec.bytes_archived > 0 && exec.bytes_archived < payload.len() as u64);
         let archive_name = format!("{after_ttl}_com.ghost.expired.tar.gz");
         assert!(fds.trash_dir.join(&archive_name).exists());
+        assert!(
+            gdrive_mount.join("tgc_backups").join(&archive_name).exists(),
+            "Google Drive backup must contain archived .tar.gz"
+        );
         let manifest_text = fs::read_to_string(fds.trash_dir.join("manifest.dat")).unwrap();
         assert!(manifest_text.contains(&format!("{archive_name}|")));
 
@@ -701,6 +736,8 @@ mod tests {
                 execute: true,
                 force: false,
                 check_lsof: false,
+                require_backup: true,
+                rclone_remote: None,
             },
         );
 
@@ -735,6 +772,43 @@ mod tests {
     }
 
     #[test]
+    fn missing_gdrive_backup_gate_aborts_rc_12_and_preserves_original() {
+        let base = std::env::temp_dir().join(format!("tgc_backup_gate_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cache_target = base.join("Library/Caches/com.ghost.preserved");
+        fs::create_dir_all(&cache_target).unwrap();
+        fs::write(cache_target.join("keep.dat"), b"do-not-lose").unwrap();
+
+        let mut ledger = Ledger::default();
+        ledger.reconcile(1000, &[(cache_target.clone(), "com.ghost.preserved".into(), 11)]);
+        let owners = OwnerIndex::default();
+        let fds = FileDescriptors::resolve(&base, None);
+        let after_ttl = 1000 + DROP_TTL_SECS;
+
+        // No GoogleDrive-* mount and no rclone_remote -> must abort RC=12 and keep original
+        let report = sweep(
+            &mut ledger,
+            &owners,
+            &base,
+            &fds.trash_dir,
+            &fds.audit_file,
+            after_ttl,
+            SweepOptions {
+                execute: true,
+                force: false,
+                check_lsof: false,
+                require_backup: true,
+                rclone_remote: None,
+            },
+        );
+        assert_eq!(report.guard_abort_rc, Some(RC_SEVERE));
+        assert!(report.staged.is_empty());
+        assert!(cache_target.join("keep.dat").exists(), "original must remain untouched");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn max_sweep_cap_circuit_breaker_returns_rc_12_without_force() {
         let base = std::env::temp_dir().join(format!("tgc_cap_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -763,6 +837,8 @@ mod tests {
                 execute: true,
                 force: false,
                 check_lsof: false,
+                require_backup: false,
+                rclone_remote: None,
             },
         );
         assert_eq!(report.guard_abort_rc, Some(RC_SEVERE));

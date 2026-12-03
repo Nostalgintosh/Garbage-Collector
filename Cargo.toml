@@ -1,6 +1,6 @@
 [package]
 name = "tgc"
-version = "0.0.3-alpha"
+version = "0.0.4-alpha"
 edition = "2021"
 description = "The Garbage Collector (tgc) — Rust-inspired ownership garbage collector for macOS ~/Library metadata"
 license = "MIT"

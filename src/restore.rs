@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-RESTORE
-//!   VERSION:      y2026.1 SV v0.00.3-alpha
+//!   VERSION:      y2026.1 SV v0.00.4-alpha
 //!   PURPOSE:      UNPACK COMPACTED `.tar.gz` ARCHIVES FROM `~/.tgc_trash`
 //!                 USING FLAT `manifest.dat` AND PIN AS `P` (PROTECTED).
 //!
@@ -225,8 +225,10 @@ mod tests {
         fs::create_dir_all(&orig).unwrap();
         fs::write(orig.join("state.json"), r#"{"ok":true}"#).unwrap();
 
-        // Compact & append to flat ~/.tgc_trash/manifest.dat
-        let (archive_name, _) = step_4300_compact_and_drop(&orig, &trash_dir, 1_764_718_800).unwrap();
+        // Compact & append to flat ~/.tgc_trash/manifest.dat (local-only in restore unit test)
+        let (archive_name, _) =
+            step_4300_compact_and_drop(&orig, &trash_dir, &base, 1_764_718_800, false, None)
+                .unwrap();
         assert!(!orig.exists());
         assert!(trash_dir.join(&archive_name).exists());
         assert!(trash_dir.join("manifest.dat").exists());
@@ -255,7 +257,9 @@ mod tests {
         assert!(loaded.is_protected(&orig, "com.example.oldapp", &base));
 
         // Second restore attempt when destination already exists returns RC=08 (conflict)
-        let (arch2, _) = step_4300_compact_and_drop(&orig, &trash_dir, 1_764_718_900).unwrap();
+        let (arch2, _) =
+            step_4300_compact_and_drop(&orig, &trash_dir, &base, 1_764_718_900, false, None)
+                .unwrap();
         assert!(trash_dir.join(&arch2).exists());
         fs::create_dir_all(&orig).unwrap(); // app recreated folder
         let conflict = step_5000_restore_archive(

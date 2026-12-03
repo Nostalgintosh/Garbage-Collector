@@ -1,12 +1,12 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-CLI
-//!   VERSION:      y2026.1 SV v0.00.3-alpha
+//!   VERSION:      y2026.1 SV v0.00.4-alpha
 //!   REMARKS:      ZERO-DEPENDENCY `std::env::args` PARM PARSER.
 //!
 //! DATA DIVISION.
 //!   WORKING-STORAGE SECTION.
-//!     01 WS-VERSION   PIC X(24) VALUE "y2026.1 SV v0.00.3-alpha".
+//!     01 WS-VERSION   PIC X(24) VALUE "y2026.1 SV v0.00.4-alpha".
 //!     01 WS-COMMAND   (CHECK | STATUS | SWEEP | PROTECT | RESTORE | PURGE | HELP | VERSION).
 //!
 //! PROCEDURE DIVISION.
@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-pub const VERSION: &str = "y2026.1 SV v0.00.3-alpha";
+pub const VERSION: &str = "y2026.1 SV v0.00.4-alpha";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cli {
@@ -39,6 +39,8 @@ pub enum Command {
         execute: bool,
         force: bool,
         verbose: bool,
+        rclone_remote: Option<String>,
+        no_backup: bool,
     },
     Protect {
         target: Option<String>,
@@ -202,18 +204,62 @@ fn parse_sweep(args: &[String]) -> Result<Command, CliError> {
     let mut execute = false;
     let mut force = false;
     let mut verbose = false;
+    let mut rclone_remote: Option<String> = None;
+    let mut no_backup = false;
 
-    for arg in args {
-        match arg.as_str() {
-            "--execute" => execute = true,
-            "--dry-run" => execute = false,
-            "--force" => force = true,
-            "-v" | "--verbose" => verbose = true,
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--execute" => {
+                execute = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                execute = false;
+                i += 1;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            "--no-backup" => {
+                no_backup = true;
+                i += 1;
+            }
+            "--rclone-remote" => {
+                let next = args.get(i + 1).ok_or_else(|| {
+                    CliError::new(
+                        "missing value for `--rclone-remote`",
+                        Some("usage: --rclone-remote gdrive:tgc_backups".to_string()),
+                    )
+                })?;
+                rclone_remote = Some(next.clone());
+                i += 2;
+            }
+            _ if arg.starts_with("--rclone-remote=") => {
+                let val = &arg["--rclone-remote=".len()..];
+                if val.is_empty() {
+                    return Err(CliError::new(
+                        "empty value for `--rclone-remote=`",
+                        Some("usage: --rclone-remote gdrive:tgc_backups".to_string()),
+                    ));
+                }
+                rclone_remote = Some(val.to_string());
+                i += 1;
+            }
+            "-v" | "--verbose" => {
+                verbose = true;
+                i += 1;
+            }
             "-h" | "--help" => return Ok(Command::Help),
             other => {
                 return Err(CliError::new(
                     format!("unexpected argument `{other}` for `tgc sweep`"),
-                    Some("usage: tgc sweep [--execute] [--force] [--verbose]".to_string()),
+                    Some(
+                        "usage: tgc sweep [--execute] [--force] [--rclone-remote <REMOTE>] [--no-backup] [--verbose]"
+                            .to_string(),
+                    ),
                 ));
             }
         }
@@ -223,6 +269,8 @@ fn parse_sweep(args: &[String]) -> Result<Command, CliError> {
         execute,
         force,
         verbose,
+        rclone_remote,
+        no_backup,
     })
 }
 
@@ -350,8 +398,10 @@ SUBCOMMANDS:
     version    Print version information
 
 SWEEP / PURGE OPTIONS:
-    --execute  Perform reversible trash staging (`sweep`) or permanent deletion (`purge`)
-    --force    Override 30-hour/7-day TTL and 15-item / 2 GiB sweep cap (safelist & P still enforced)
+    --execute                 Compact, back up to Google Drive, and drop (`sweep`) or erase (`purge`)
+    --force                   Override 30-hour/7-day TTL and 15-item / 2 GiB cap (safelist & P enforced)
+    --rclone-remote <REMOTE>  Headless rclone fallback remote (e.g. `gdrive:tgc_backups`)
+    --no-backup               Bypass Google Drive backup gate (local ~/.tgc_trash archive only)
 
 PROTECT OPTIONS:
     --list     List all protected (`'static`) targets
@@ -388,7 +438,30 @@ mod tests {
             Command::Sweep {
                 execute: false,
                 force: false,
-                verbose: false
+                verbose: false,
+                rclone_remote: None,
+                no_backup: false,
+            }
+        );
+    }
+
+    #[test]
+    fn sweep_parses_rclone_remote_and_no_backup() {
+        let cli = parse_args(&s(&[
+            "sweep",
+            "--execute",
+            "--rclone-remote",
+            "gdrive:tgc_backups",
+        ]))
+        .unwrap();
+        assert_eq!(
+            cli.command,
+            Command::Sweep {
+                execute: true,
+                force: false,
+                verbose: false,
+                rclone_remote: Some("gdrive:tgc_backups".to_string()),
+                no_backup: false,
             }
         );
     }

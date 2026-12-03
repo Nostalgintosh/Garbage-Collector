@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-MAC
-//!   VERSION:      y2026.1 SV v0.00.3-alpha
+//!   VERSION:      y2026.1 SV v0.00.4-alpha
 //!   DATE-WRITTEN: 2026-12-02
 //!   REMARKS:      THE GARBAGE COLLECTOR (TGC) — MACOS EDITION.
 //!                 TREATS ~/Library METADATA LIKE RUST OWNERSHIP WITH A
@@ -36,6 +36,7 @@
 //!   step_9000_emit_sysprint()
 //! ======================================================================
 
+mod backup;
 mod cli;
 mod diag;
 mod guard;
@@ -150,7 +151,12 @@ fn main() -> ExitCode {
                     execute,
                     force,
                     verbose,
-                } => submit_sweep_job(&mut state, execute, force, verbose, &printer),
+                    rclone_remote,
+                    no_backup,
+                } => {
+                    let remote = rclone_remote.or_else(|| env::var("TGC_RCLONE_REMOTE").ok());
+                    submit_sweep_job(&mut state, execute, force, verbose, remote, !no_backup, &printer)
+                }
                 Command::Protect {
                     target,
                     remove,
@@ -253,6 +259,8 @@ fn submit_sweep_job(
     execute: bool,
     force: bool,
     verbose: bool,
+    rclone_remote: Option<String>,
+    require_backup: bool,
     printer: &Printer,
 ) -> ExitCode {
     let ledger_disp = if execute { Disp::Old } else { Disp::Shr };
@@ -298,13 +306,15 @@ fn submit_sweep_job(
             .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
         )
         .step(
-            Step::exec("STEP4000", "TGC-SWEEP", |s: &mut JobState| {
+            Step::exec("STEP4000", "TGC-SWEEP", move |s: &mut JobState| {
                 step_4000_sweep_expired(
                     s,
                     SweepOptions {
                         execute,
                         force,
                         check_lsof: true,
+                        require_backup,
+                        rclone_remote,
                     },
                     verbose,
                     printer,
@@ -692,14 +702,20 @@ fn step_4000_sweep_expired(
     }
 
     let mode_label = if opts.execute { "EXECUTE" } else { "DRY-RUN" };
+    let backup_label = if opts.require_backup {
+        ", backup=gdrive"
+    } else {
+        ", backup=off"
+    };
     printer.status(
         "Sweeping",
         &format!(
-            "mode={mode_label}{} (TGC-GUARD cap/lock + lsof open-handle checks)",
+            "mode={mode_label}{}{backup_label} (TGC-GUARD cap/lock + lsof open-handle checks)",
             if opts.force { ", force=true" } else { "" }
         ),
     );
 
+    let execute = opts.execute;
     state.sysprint.targets_scanned = state.ledger.quarantined.len();
     state.sweep = sweeper::sweep(
         &mut state.ledger,
@@ -729,7 +745,7 @@ fn step_4000_sweep_expired(
 
     let mut step_rc = RC_OK;
 
-    if opts.execute {
+    if execute {
         state.sysprint.items_swept = state.sweep.staged.len();
         if let Err(err) = state.ledger.save(&state.fds.ledger_file) {
             printer.emit(
