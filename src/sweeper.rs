@@ -165,7 +165,10 @@ pub fn step_4300_compact_and_drop(
         .map_err(|_| guard::RC_SEVERE)?;
     writeln!(manifest, "{}|{}", archive_name, locked_target.display())
         .map_err(|_| guard::RC_SEVERE)?;
-    let _ = manifest.sync_all();
+    manifest.sync_all().map_err(|err| {
+        eprintln!("error[GC018]: could not sync restore manifest: {err}");
+        guard::RC_SEVERE
+    })?;
 
     // 4. Only delete original AFTER compaction + Drive backup + manifest append succeed
     if locked_target.is_dir() {

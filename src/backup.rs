@@ -20,7 +20,8 @@
 //!   find_macos_gdrive_mount()
 //! ======================================================================
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -36,7 +37,7 @@ const BACKUP_SUBDIR: &str = "tgc_backups";
 
 /// STEP 4350: BACKUP COMPACTED ARCHIVE TO GOOGLE DRIVE
 /// Checks for native macOS Google Drive for Desktop mount first; falls back to `rclone`.
-/// Verifies byte-for-byte size match and returns `Err(12)` on any failure so deletion aborts.
+/// Reads back the mounted copy and returns `Err(12)` on any failure so deletion aborts.
 pub fn step_4350_backup_to_gdrive(
     archive_path: &Path,
     home_dir: &Path,
@@ -62,13 +63,23 @@ pub fn step_4350_backup_to_gdrive(
             RC_SEVERE
         })?;
 
-        // Verify byte-for-byte size match before approving deletion
         if copied_bytes != expected_bytes {
             eprintln!(
                 "error[GC032]: backup size mismatch (src {} B != dst {} B)",
                 expected_bytes, copied_bytes
             );
             return Err(RC_SEVERE);
+        }
+        match archives_match(archive_path, &dest_file, expected_bytes) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("error[GC032]: backup content differs from the original archive");
+                return Err(RC_SEVERE);
+            }
+            Err(err) => {
+                eprintln!("error[GC032]: could not verify backup content: {err}");
+                return Err(RC_SEVERE);
+            }
         }
 
         println!("note[GC000]: backed up to {}", dest_file.display());
@@ -106,6 +117,26 @@ pub fn step_4350_backup_to_gdrive(
     Err(RC_SEVERE)
 }
 
+fn archives_match(source: &Path, backup: &Path, mut remaining: u64) -> io::Result<bool> {
+    let mut source = File::open(source)?;
+    let mut backup = File::open(backup)?;
+    let mut source_bytes = [0; 16 * 1024];
+    let mut backup_bytes = [0; 16 * 1024];
+
+    while remaining > 0 {
+        let bytes = remaining.min(source_bytes.len() as u64) as usize;
+        source.read_exact(&mut source_bytes[..bytes])?;
+        backup.read_exact(&mut backup_bytes[..bytes])?;
+        if source_bytes[..bytes] != backup_bytes[..bytes] {
+            return Ok(false);
+        }
+        remaining -= bytes as u64;
+    }
+
+    let mut extra = [0];
+    Ok(source.read(&mut extra)? == 0 && backup.read(&mut extra)? == 0)
+}
+
 /// Scans `~/Library/CloudStorage/` for `GoogleDrive-*`
 pub fn find_macos_gdrive_mount(home_dir: &Path) -> Option<PathBuf> {
     let cloud_dir = home_dir.join("Library").join("CloudStorage");
@@ -129,7 +160,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backs_up_to_macos_gdrive_mount_and_verifies_size() {
+    fn backs_up_to_macos_gdrive_mount_and_verifies_content() {
         let base = std::env::temp_dir().join(format!("tgc_backup_ok_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
 
@@ -137,7 +168,7 @@ mod tests {
         fs::create_dir_all(&mount).unwrap();
 
         let archive = base.join("1764718800_com.example.old.tar.gz");
-        let payload = vec![7u8; 512];
+        let payload = vec![7u8; 32 * 1024 + 1];
         fs::write(&archive, &payload).unwrap();
 
         step_4350_backup_to_gdrive(&archive, &base, None).unwrap();
@@ -146,7 +177,12 @@ mod tests {
             .join(BACKUP_SUBDIR)
             .join("1764718800_com.example.old.tar.gz");
         assert!(dest.exists());
-        assert_eq!(fs::metadata(&dest).unwrap().len(), 512);
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+
+        let mut different = payload.clone();
+        *different.last_mut().unwrap() = 9;
+        fs::write(&dest, different).unwrap();
+        assert!(!archives_match(&archive, &dest, payload.len() as u64).unwrap());
 
         let _ = fs::remove_dir_all(&base);
     }

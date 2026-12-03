@@ -5,7 +5,7 @@
 //!   DATE-WRITTEN: 2026-12-02
 //!   REMARKS:      THE GARBAGE COLLECTOR (TGC) — MACOS EDITION.
 //!                 TREATS ~/Library METADATA LIKE RUST OWNERSHIP WITH A
-//!                 30-HOUR DROP DELAY, REVERSIBLE `~/.tgc_trash` STAGING,
+//!                 30-DAY DROP DELAY, REVERSIBLE `~/.tgc_trash` STAGING,
 //!                 `TGC-GUARD` CIRCUIT BREAKERS, AND JCL-STYLE RUST JOBS.
 //!
 //! ENVIRONMENT DIVISION.
@@ -316,7 +316,6 @@ fn submit_sweep_job(
                         require_backup,
                         rclone_remote,
                     },
-                    verbose,
                     printer,
                 )
             })
@@ -690,7 +689,6 @@ fn step_3900_reorg_ledger(
 fn step_4000_sweep_expired(
     state: &mut JobState,
     opts: SweepOptions,
-    verbose: bool,
     printer: &Printer,
 ) -> u8 {
     if state.ledger.quarantined.is_empty() {
@@ -738,6 +736,13 @@ fn step_4000_sweep_expired(
         );
     }
 
+    for (entry, reason) in &state.sweep.skipped_safety {
+        printer.emit(
+            &Diagnostic::info(format!("skipped `{}`: {reason}", entry.identifier))
+                .location(shorten_home(&entry.path, &state.home)),
+        );
+    }
+
     if let Some(rc) = state.sweep.guard_abort_rc {
         state.sysprint.orphans_tracked = state.ledger.quarantined.len();
         return rc;
@@ -775,15 +780,6 @@ fn step_4000_sweep_expired(
                     shorten_home(&entry.path, &state.home),
                     format_bytes(entry.size_bytes)
                 ),
-            );
-        }
-    }
-
-    if verbose {
-        for (entry, reason) in &state.sweep.skipped_safety {
-            printer.emit(
-                &Diagnostic::info(format!("skipped `{}`: {reason}", entry.identifier))
-                    .location(shorten_home(&entry.path, &state.home)),
             );
         }
     }
