@@ -1,9 +1,18 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./licenses/brief-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./licenses/brief-logo.svg">
+    <img alt="BRIEF — Baseline Rights, Intent, and Explanation File" src="./licenses/brief-logo.svg" width="320">
+  </picture>
+</p>
+
 > **SOURCE CODE DISCLOSURE NOTICE:**  
 > You **CAN** use, modify, and integrate this code into private or commercial projects **without showing your source code**, as long as you keep the original copyright and license notices.
 
 # BRIEF — Baseline Rights, Intent, & Explanation File
 **Spec Version:** BRIEF-1.0  
 **Project:** The Garbage Collector (tgc)  
+**Copyright:** Copyright (c) 2026 Nostalgintosh  
 **Available License Tracks:** `MIT` | `Apache-2.0`  
 **SPDX Expression:** `MIT OR Apache-2.0`  
 **Governing Legal Text:** See `/licenses/` directory

@@ -1,6 +1,6 @@
 # The Garbage Collector (`tgc`) — macOS Edition
 
-[![BRIEF: Proprietary-Safe](https://img.shields.io/badge/BRIEF-Proprietary--Safe%20(No%20Source%20Disclosure)-2EA44F?style=flat-square)](./BRIEF.md)
+[![BRIEF: Proprietary-Safe](https://img.shields.io/badge/BRIEF-Proprietary--Safe%20%28No%20Source%20Disclosure%29-2EA44F?style=flat-square)](./BRIEF.md)
 
 **Version:** `y2026.1 SV v0.1.0` · **PROGRAM-ID:** `TGC-MAC`
 
@@ -58,6 +58,16 @@ tgc purge --execute
 See [SPEC.md](SPEC.md) for the full technical specification.
 
 ## License
+
+<p>
+  <a href="./BRIEF.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./licenses/brief-logo-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="./licenses/brief-logo.svg">
+      <img alt="BRIEF — Baseline Rights, Intent, and Explanation File" src="./licenses/brief-logo.svg" width="260">
+    </picture>
+  </a>
+</p>
 
 > **SOURCE CODE DISCLOSURE NOTICE:**  
 > You **CAN** use, modify, and integrate this code into private or commercial projects **without showing your source code**, as long as you keep the original copyright and license notices.
