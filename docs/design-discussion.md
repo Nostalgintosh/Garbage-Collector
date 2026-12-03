@@ -18,4 +18,4 @@ The macOS build passed a disposable archive-and-restore test and preserved the o
 
 ## Release and licensing
 
-The release label pairs a year and sequence with a software version, as in `y2026.1 SV v0.1.0`. The [changelog](../CHANGELOG.md) records unreleased changes. The [BRIEF](../BRIEF.md) records provenance and explains the choice of MIT or Apache 2.0. Similar cleanup tools informed the comparison. The implementation uses original Rust code.
+The release label pairs a year and sequence with a software version, as in `y2026.2 SV v0.2.0`. The [changelog](../CHANGELOG.md) records release changes. The [BRIEF](../BRIEF.md) records provenance and explains the choice of MIT or Apache 2.0. Similar cleanup tools informed the comparison. The implementation uses original Rust code.

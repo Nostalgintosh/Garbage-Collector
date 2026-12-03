@@ -95,18 +95,20 @@ Reviewed by / date:     ____________________________
 
 ## 7. License and Provenance Review
 
-### Unreleased after y2026.1 SV v0.1.0
+### y2026.2 SV v0.2.0
 
 - Reviewed the signed installer, sweep skip reporting, mounted backup verification, and restore-manifest changes through commit `b4ddf8e`.
 - The skip-reporting behavior was informed by an MIT-licensed project. The implementation uses TGC's existing Rust diagnostics and imports no upstream source. [Sweep](https://github.com/Alyetama/Sweep)
 - AppCleaner, Mole, and Pearcleaner were feature comparisons. No code or assets from those projects entered the patch. [AppCleaner](https://github.com/popyapp/app_cleaner) · [Mole license](https://github.com/tw93/Mole/blob/main/LICENSE) · [Pearcleaner license](https://github.com/alienator88/Pearcleaner#license)
 - The repository license and Cargo metadata agree on both tracks. The license summary was checked against the published texts. [MIT](https://opensource.org/license/mit) · [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0)
 
-### Unreleased cross-platform cache preview
+#### Cross-platform cache preview
 
 - The cache preview and test use original Rust code and the standard library. The patch adds no external Rust crates or bundled tools.
 - Native CI uses GitHub's MIT-licensed checkout action pinned to a source revision. It runs during testing and is separate from the TGC binary. [Checkout license](https://github.com/actions/checkout/blob/11d5960a326750d5838078e36cf38b85af677262/LICENSE)
 
-### Unreleased design discussion notes
+#### Design discussion notes
 
 - The [design discussion](docs/design-discussion.md) is an original summary of TGC's behavior, validation, platform scope, and release conventions. The documentation update adds no external code, assets, dependencies, or tools.
+
+The release version update introduces no new dependencies, tools, or third-party material. The governing license texts and Cargo license expression continue to declare the choice of MIT or Apache 2.0.
