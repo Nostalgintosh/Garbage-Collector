@@ -29,6 +29,14 @@
 cargo build --release
 ```
 
+### Install (signed)
+
+```bash
+scripts/install.sh
+```
+
+Builds, signs with a stable identity (identifier `com.local.tgc`), and installs to `~/.local/bin/tgc`. macOS remembers privacy approvals by code signature; the default ad-hoc signature changes on every rebuild, so an unsigned reinstall re-prompts for access to other apps' data. A self-signed certificate named `tgc Local Code Signing` in the login keychain is enough (Keychain Access → Certificate Assistant → Create a Certificate, type *Code Signing*), or set `TGC_SIGN_IDENTITY`.
+
 ## 30-Day Soak Test & Usage
 
 ```bash
