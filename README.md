@@ -7,7 +7,7 @@
 > **Warning:** Never enable `tgc sweep --execute` in `launchd` until you have audited at least **30 days** of `tgc check --execute` and `tgc status` output and confirmed zero false positives against your active apps.
 
 ## Highlights
-- **Zero External Crates:** Pure Rust `std` only (~440 KB stripped release binary; ceiling: 2.88 MB).
+- **Zero External Crates:** Pure Rust `std` only (~480 KB stripped release binary; ceiling: 2.88 MB).
 - **Nested App & Vendor Indexing:** Recursively scans `/Applications` up to depth 3 (catching suites like `/Applications/Autodesk/maya2027/Maya.app`), indexes vendor names from `CFBundleIdentifier` and vendor folders, and protects Apple/macOS system paths (`com.apple.*`, `group.com.apple.*`, `CloudDocs`, `MobileSync`, `LaunchServices`, `Application Support/tgc`).
 - **Circuit Breakers & Safety Locks ([`src/guard.rs`](src/guard.rs) / `TGC-GUARD`):**
   - **Zero-Root Abort (`step_1900_verify_root_floor`, `RC = 12`):** Aborts immediately if fewer than 10 active `.app` bundles are indexed.

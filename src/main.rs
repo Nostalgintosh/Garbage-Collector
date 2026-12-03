@@ -637,7 +637,7 @@ fn step_3000_update_ledger(
         if expired_count > 0 {
             printer.emit(
                 &Diagnostic::info(format!(
-                    "{expired_count} item(s) have passed the 30-hour drop delay"
+                    "{expired_count} item(s) have passed the 30-day drop delay"
                 ))
                 .help("preview with `tgc sweep` or stage reversibly with `tgc sweep --execute`"),
             );
@@ -696,7 +696,7 @@ fn step_4000_sweep_expired(
     if state.ledger.quarantined.is_empty() {
         printer.emit(
             &Diagnostic::info("nothing in quarantine to sweep")
-                .help("run `tgc check` first to index dangling references"),
+                .help("run `tgc check --execute` first to index dangling references"),
         );
         return RC_OK;
     }
@@ -800,7 +800,7 @@ fn step_4000_sweep_expired(
         printer.status_warn(
             "Dry-Run",
             &format!(
-                "{} item(s) eligible ({}) | {} within 30-hour TTL | {} skipped (in-use)",
+                "{} item(s) eligible ({}) | {} within 30-day TTL | {} skipped (in-use)",
                 state.sweep.staged.len(),
                 format_bytes(state.sweep.bytes_reclaimed),
                 state.sweep.skipped_ttl.len(),
@@ -909,7 +909,7 @@ fn step_5000_report_status(state: &mut JobState, verbose: bool, printer: &Printe
     }
 
     let mut entries: Vec<_> = state.ledger.quarantined.values().collect();
-    entries.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    entries.sort_by_key(|e| std::cmp::Reverse(e.size_bytes));
 
     let limit = if verbose { usize::MAX } else { 20 };
     for entry in entries.iter().take(limit) {

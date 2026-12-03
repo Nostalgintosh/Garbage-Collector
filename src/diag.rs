@@ -279,6 +279,11 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 pub fn format_duration(secs: u64) -> String {
+    if secs >= 86_400 {
+        let days = secs / 86_400;
+        let day_hours = (secs % 86_400) / 3600;
+        return format!("{days}d {day_hours}h");
+    }
     let hours = secs / 3600;
     let mins = (secs % 3600) / 60;
     let rem_secs = secs % 60;
@@ -307,7 +312,10 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2.0 KB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
-        assert_eq!(format_duration(108_000), "30h 00m");
+        assert_eq!(format_duration(2_592_000), "30d 0h");
+        assert_eq!(format_duration(29 * 86_400 + 14 * 3600 + 59 * 60), "29d 14h");
+        assert_eq!(format_duration(86_400), "1d 0h");
+        assert_eq!(format_duration(86_399), "23h 59m");
         assert_eq!(format_duration(3661), "1h 01m");
         assert_eq!(format_duration(45), "45s");
     }

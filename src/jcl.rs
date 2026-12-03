@@ -29,7 +29,7 @@ use crate::diag::Printer;
 
 /// `RC = 00` — Clean run; zero dangling references found.
 pub const RC_OK: u8 = 0;
-/// `RC = 04` — Warning; dangling references detected or quarantined (30-hour timer active).
+/// `RC = 04` — Warning; dangling references detected or quarantined (30-day timer active).
 pub const RC_WARNING: u8 = 4;
 /// `RC = 08` — Partial error; permission denied on a target path or unreadable `Info.plist`.
 pub const RC_PARTIAL_ERR: u8 = 8;

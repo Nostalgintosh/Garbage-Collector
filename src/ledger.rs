@@ -3,7 +3,7 @@
 //!   PROGRAM-ID:   TGC-LEDGER
 //!   VERSION:      y2026.1 SV v0.00.4-alpha
 //!   REMARKS:      FIXED-WIDTH FLAT-FILE LEDGER (`ledger.dat`),
-//!                 IGNORE LIST (`ignore.dat`), AND 30-HOUR TTL ENGINE.
+//!                 IGNORE LIST (`ignore.dat`), AND 30-DAY TTL ENGINE.
 //!
 //! ENVIRONMENT DIVISION.
 //!   INPUT-OUTPUT SECTION.
@@ -24,7 +24,7 @@
 //!           05 IDENTIFIER       PIC X(64).   (* NORMALIZED BUNDLE ID OR APP NAME   *)
 //!           05 TARGET-PATH      PIC X(256).  (* ESCAPED FILESYSTEM PATH            *)
 //!   WORKING-STORAGE SECTION.
-//!     01 WS-DROP-TTL-SECS       PIC 9(06) VALUE 108000.
+//!     01 WS-DROP-TTL-SECS       PIC 9(07) VALUE 2592000.
 //!
 //! PROCEDURE DIVISION.
 //!   1000-LOAD-LEDGER-FILE.
@@ -44,8 +44,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 // DATA DIVISION — WORKING-STORAGE SECTION
 // ======================================================================
 
-/// 30-hour quarantine TTL in seconds (`PIC 9(06) VALUE 108000`).
-pub const DROP_TTL_SECS: u64 = 108_000;
+/// 30-day quarantine TTL in seconds (`PIC 9(07) VALUE 2592000`).
+pub const DROP_TTL_SECS: u64 = 2_592_000;
 
 /// Fixed-width `ledger.dat` format header.
 const LEDGER_HEADER: &str = "# TGC-LEDGER-DAT V1 FIXED-WIDTH";
@@ -601,7 +601,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ttl_math_enforces_30_hours() {
+    fn ttl_math_enforces_30_days() {
         let rec = LedgerRecord::new_quarantined(
             PathBuf::from("/Users/test/Library/Caches/com.example.foo"),
             "com.example.foo".to_string(),
@@ -610,11 +610,14 @@ mod tests {
             4096,
         );
         assert!(!rec.is_expired(1_000_000));
-        assert_eq!(rec.remaining_secs(1_000_000), 108_000);
-        assert!(!rec.is_expired(1_000_000 + 107_999));
-        assert_eq!(rec.remaining_secs(1_000_000 + 107_999), 1);
-        assert!(rec.is_expired(1_000_000 + 108_000));
-        assert_eq!(rec.remaining_secs(1_000_000 + 108_000), 0);
+        assert_eq!(DROP_TTL_SECS, 30 * 24 * 3600);
+        assert_eq!(rec.remaining_secs(1_000_000), 2_592_000);
+        // The old 30-hour mark must no longer expire the record.
+        assert!(!rec.is_expired(1_000_000 + 108_000));
+        assert!(!rec.is_expired(1_000_000 + 2_591_999));
+        assert_eq!(rec.remaining_secs(1_000_000 + 2_591_999), 1);
+        assert!(rec.is_expired(1_000_000 + 2_592_000));
+        assert_eq!(rec.remaining_secs(1_000_000 + 2_592_000), 0);
     }
 
     #[test]

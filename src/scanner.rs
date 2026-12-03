@@ -114,7 +114,7 @@ pub fn scan_library(home: &Path, owners: &OwnerIndex, ledger: &Ledger) -> ScanSu
                 continue;
             }
 
-            if owners.has_owner(&name) {
+            if owners.owns_path(&path) {
                 summary.owned_count += 1;
                 continue;
             }

@@ -161,7 +161,8 @@ pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
 }
 
 fn parse_check(args: &[String]) -> Result<Command, CliError> {
-    let mut write_ledger = true;
+    // Safe by default: `check` never writes ledger.dat unless `--execute` is passed.
+    let mut write_ledger = false;
     let mut verbose = false;
     for arg in args {
         match arg.as_str() {
@@ -382,13 +383,13 @@ pub fn usage_text() -> String {
     format!(
         "\
 The Garbage Collector (tgc) {VERSION} — macOS Edition
-PROGRAM-ID: TGC-MAC | Rust ownership + 30-hour drop TTL + reversible trash + JCL RC codes.
+PROGRAM-ID: TGC-MAC | Rust ownership + 30-day drop TTL + reversible trash + JCL RC codes.
 
 USAGE:
     tgc [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
-    check      Index installed owners, scan ~/Library, and update ledger.dat (never deletes)
+    check      Index installed owners and scan ~/Library; --execute updates ledger.dat (never deletes)
     status     Inspect quarantined references (Q), protected rules (P), and TTL timers
     sweep      Move expired references to ~/.tgc_trash/<ts>/ (defaults to --dry-run)
     restore    Restore an item from ~/.tgc_trash/ back to its original path and mark it P
@@ -399,7 +400,8 @@ SUBCOMMANDS:
 
 SWEEP / PURGE OPTIONS:
     --execute                 Compact, back up to Google Drive, and drop (`sweep`) or erase (`purge`)
-    --force                   Override 30-hour/7-day TTL and 15-item / 2 GiB cap (safelist & P enforced)
+    --force                   sweep: lift the 15-item / 2 GiB cap (30-day TTL always enforced)
+                              purge: skip the 7-day trash wait (safelist & P enforced)
     --rclone-remote <REMOTE>  Headless rclone fallback remote (e.g. `gdrive:tgc_backups`)
     --no-backup               Bypass Google Drive backup gate (local ~/.tgc_trash archive only)
 
@@ -462,6 +464,18 @@ mod tests {
                 verbose: false,
                 rclone_remote: Some("gdrive:tgc_backups".to_string()),
                 no_backup: false,
+            }
+        );
+    }
+
+    #[test]
+    fn check_defaults_to_dry_run() {
+        let default = parse_args(&s(&["check"])).unwrap();
+        assert_eq!(
+            default.command,
+            Command::Check {
+                write_ledger: false,
+                verbose: false
             }
         );
     }

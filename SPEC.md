@@ -6,14 +6,14 @@
 **The Garbage Collector (`tgc`)** treats the macOS filesystem like Rust's memory model:
 * **Ownership:** Every installed `.app` bundle or CLI binary is an **Owner**. Its files in `~/Library/` are **Owned Metadata**.
 * **Dangling References:** When an `.app` is dragged to the Trash, its `~/Library/` folders become **dangling references** (zero active owners).
-* **Drop Delay (30-Hour TTL):** Instead of immediate deletion, dangling references enter a **30-hour quarantine** (`108_000` seconds) before `tgc` moves them to reversible trash (`~/.tgc_trash/`).
+* **Drop Delay (30-Day TTL):** Instead of immediate deletion, dangling references enter a **30-day quarantine** (`2_592_000` seconds, measured continuously from first detection; `--force` never shortens it) before `tgc` moves them to reversible trash (`~/.tgc_trash/`).
 * **Rust-Style Ergonomics:** Subcommands mirror `cargo` (`tgc check`, `tgc status`, `tgc sweep`, `tgc protect`, `tgc restore`, `tgc purge`), and terminal output mimics `rustc` diagnostics (`warning`, `note`, `help`).
 
 ### Hard Constraints
 * **Size Ceiling:** Strictly under **2.88 MB** (2 × 1.44 MB 3.5" HD floppy disks). Target stripped release binary: **200 KB – 450 KB**.
 * **Zero External Crates:** Pure Rust standard library (`std`) only. No `clap`, no `serde`, no `rusqlite`, no `plist` crates.
 * **Target Triple:** `aarch64-apple-darwin` (Apple Silicon) and `x86_64-apple-darwin` (Intel).
-* **Safe by Default:** All mutating sweep/purge commands run in `--dry-run` mode unless `--execute` is explicitly passed.
+* **Safe by Default:** All mutating commands (`check`, `sweep`, `purge`) run in `--dry-run` mode unless `--execute` is explicitly passed. A dry-run `check` never writes `ledger.dat`.
 
 ---
 
@@ -31,7 +31,7 @@ tgc/
     ├── diag.rs        # rustc-style diagnostics & SYSPRINT summary table
     ├── guard.rs       # TGC-GUARD circuit breakers (step_1900, step_4100, step_4200)
     ├── jcl.rs         # JCL-style Rust batch engine (Job, Dd, Disp, Step, Cond)
-    ├── ledger.rs      # Fixed-width ledger.dat, ignore.dat & 30-hour TTL math
+    ├── ledger.rs      # Fixed-width ledger.dat, ignore.dat & 30-day TTL math
     ├── restore.rs     # TGC-RESTORE (step_5000 / step_5100) unpack & protect P
     ├── roots.rs       # Depth-3 macOS .app bundle, vendor & $PATH owner indexer
     ├── scanner.rs     # ~/Library walker & immutable system safelist filter
@@ -44,9 +44,9 @@ tgc/
 
 | Command | Behavior |
 | :--- | :--- |
-| `tgc check [--execute \| --dry-run] [--verbose]` | Submits `TGCCHECK`: indexes active owners (depth 3), scans `~/Library/`, reconciles `ledger.dat` (never deleting targets), and emits `rustc`-style diagnostics + `SYSPRINT`. |
-| `tgc status [--verbose]` | Submits `TGCSTAT`: displays `[P]` protected entries, `[Q]` quarantined entries with remaining 30-hour TTL, and reclaimable space. |
-| `tgc sweep [--execute] [--force] [--verbose]` | Submits `TGCSWEEP`: moves expired entries into reversible `~/.tgc_trash/<timestamp>/` + `manifest.dat`. Defaults to `--dry-run`. Enforces `lsof` open-handle checks, Canonical Path Lock, and Max Sweep Cap (15 items / 2 GiB) unless `--force`. |
+| `tgc check [--execute \| --dry-run] [--verbose]` | Submits `TGCCHECK`: indexes active owners (depth 3), scans `~/Library/`, reconciles `ledger.dat` (written only with `--execute`; never deletes targets), and emits `rustc`-style diagnostics + `SYSPRINT`. |
+| `tgc status [--verbose]` | Submits `TGCSTAT`: displays `[P]` protected entries, `[Q]` quarantined entries with remaining 30-day TTL (e.g. `29d 14h`), and reclaimable space. |
+| `tgc sweep [--execute] [--force] [--verbose]` | Submits `TGCSWEEP`: moves expired entries into reversible `~/.tgc_trash/<timestamp>/` + `manifest.dat`. Defaults to `--dry-run`. Enforces `lsof` open-handle checks, Canonical Path Lock, and Max Sweep Cap (15 items / 2 GiB) unless `--force`. `--force` never bypasses the 30-day TTL. |
 | `tgc restore <path-or-id>` | Submits `TGCREST`: moves a trashed item back to its exact original location from `~/.tgc_trash/` and marks it `P` (Protected) in `ledger.dat`. |
 | `tgc purge [--execute] [--force] [--verbose]` | Submits `TGCPURGE`: permanently deletes `~/.tgc_trash/` batches older than 7 days (`604_800` s). Defaults to `--dry-run`. |
 | `tgc protect <target> [--remove] [--list]` | Submits `TGCPROT`: pins a path, bundle ID, or app name with `'static` (`P`) lifetime. |

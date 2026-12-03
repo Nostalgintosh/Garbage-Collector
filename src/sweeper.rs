@@ -199,7 +199,9 @@ pub fn sweep(
     let mut stale_missing: Vec<PathBuf> = Vec::new();
 
     for entry in entries {
-        if !opts.force && !entry.is_expired(now) {
+        // The 30-day quarantine TTL is a hard constraint: `--force` only lifts the
+        // TGC-GUARD sweep cap (step_4100), never the TTL.
+        if !entry.is_expired(now) {
             report.skipped_ttl.push(entry);
             continue;
         }
@@ -233,21 +235,19 @@ pub fn sweep(
             continue;
         }
 
-        if let Some(name) = entry.path.file_name().and_then(|n| n.to_str()) {
-            if owners.has_owner(name) {
-                let reason = "active owner detected during pre-sweep re-check".to_string();
-                log_audit(
-                    audit_file,
-                    now,
-                    opts.execute,
-                    "SKIPPED",
-                    entry.size_bytes,
-                    &entry.path,
-                    &reason,
-                );
-                report.skipped_safety.push((entry, reason));
-                continue;
-            }
+        if owners.owns_path(&entry.path) {
+            let reason = "active owner detected during pre-sweep re-check".to_string();
+            log_audit(
+                audit_file,
+                now,
+                opts.execute,
+                "SKIPPED",
+                entry.size_bytes,
+                &entry.path,
+                &reason,
+            );
+            report.skipped_safety.push((entry, reason));
+            continue;
         }
 
         if !entry.path.exists() {
@@ -844,6 +844,56 @@ mod tests {
         assert_eq!(report.guard_abort_rc, Some(RC_SEVERE));
         assert!(report.staged.is_empty());
         assert!(base.join("Library/Caches/com.ghost.app0").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn force_never_bypasses_30_day_ttl() {
+        let base = std::env::temp_dir().join(format!("tgc_force_ttl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let target = base.join("Library/Caches/com.ghost.young");
+        fs::create_dir_all(&target).unwrap();
+        let mut ledger = Ledger::default();
+        ledger.reconcile(1000, &[(target.clone(), "com.ghost.young".into(), 64)]);
+
+        let owners = OwnerIndex::default();
+        let fds = FileDescriptors::resolve(&base, None);
+        let opts = || SweepOptions {
+            execute: true,
+            force: true,
+            check_lsof: false,
+            require_backup: false,
+            rclone_remote: None,
+        };
+
+        // One second short of 30 days: `--force --execute` must still refuse.
+        let early = sweep(
+            &mut ledger,
+            &owners,
+            &base,
+            &fds.trash_dir,
+            &fds.audit_file,
+            1000 + DROP_TTL_SECS - 1,
+            opts(),
+        );
+        assert!(early.staged.is_empty());
+        assert_eq!(early.skipped_ttl.len(), 1);
+        assert!(target.exists());
+
+        // At exactly 30 days the item becomes eligible.
+        let due = sweep(
+            &mut ledger,
+            &owners,
+            &base,
+            &fds.trash_dir,
+            &fds.audit_file,
+            1000 + DROP_TTL_SECS,
+            opts(),
+        );
+        assert_eq!(due.staged.len(), 1);
+        assert!(!target.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

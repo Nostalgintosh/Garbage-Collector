@@ -9,7 +9,8 @@
 //!   INPUT-OUTPUT SECTION.
 //!     FILE-CONTROL.
 //!       SELECT APP-ROOTS  ASSIGN TO "/Applications", "/System/Applications", "~/Applications".
-//!       SELECT PATH-BINS  ASSIGN TO "$PATH", "/opt/homebrew/bin", "/usr/local/bin".
+//!       SELECT PATH-BINS  ASSIGN TO "$PATH", "/opt/homebrew/bin", "/usr/local/bin", "/usr/libexec".
+//!       SELECT LAUNCHD    ASSIGN TO "/System/Library/Launch{Agents,Daemons}", "/Library/Launch{Agents,Daemons}".
 //!
 //! DATA DIVISION (WORKING-STORAGE).
 //!   01 WS-SCAN-CONSTANTS.
@@ -27,6 +28,7 @@
 //!   step_1110_index_bundle_plist()
 //!   step_1120_scan_path_bins()
 //!   step_1130_resolve_owner_match()
+//!   step_1150_index_launchd_labels()
 //! ======================================================================
 
 use std::collections::BTreeSet;
@@ -49,6 +51,11 @@ pub struct OwnerIndex {
     pub app_names: BTreeSet<String>,
     pub vendor_namespaces: BTreeSet<String>,
     pub cli_binaries: BTreeSet<String>,
+    /// Apple framework and daemon names (exact-match owners only).
+    pub system_names: BTreeSet<String>,
+    /// Compact names of third-party apps (outside `/System`), used for vendor-folder children.
+    pub installed_app_names: BTreeSet<String>,
+    indexing_system: bool,
     pub app_bundle_count: usize,
     pub cli_binary_count: usize,
     pub partial_errors: Vec<(PathBuf, String)>,
@@ -71,8 +78,10 @@ impl OwnerIndex {
         ];
 
         for root in &app_roots {
+            index.indexing_system = root.starts_with("/System");
             index.step_1100_walk_app_dir(root, 0);
         }
+        index.indexing_system = false;
 
         // 2. Index CLI binaries from $PATH + standard macOS bin directories
         let mut bin_dirs: BTreeSet<PathBuf> = BTreeSet::new();
@@ -87,12 +96,34 @@ impl OwnerIndex {
         bin_dirs.insert(PathBuf::from("/usr/local/bin"));
         bin_dirs.insert(home.join(".cargo").join("bin"));
         bin_dirs.insert(home.join(".local").join("bin"));
+        // Apple per-user daemons (e.g. `icloudmailagent`) keep ~/Library state under their binary name.
+        bin_dirs.insert(PathBuf::from("/usr/libexec"));
 
         for dir in &bin_dirs {
             index.step_1120_scan_path_bins(dir);
         }
 
-        // 3. Index Homebrew Caskroom names if present
+        // 3. Index launchd job labels (Apple daemons + installed vendor helper services)
+        for dir in [
+            "/System/Library/LaunchAgents",
+            "/System/Library/LaunchDaemons",
+            "/Library/LaunchAgents",
+            "/Library/LaunchDaemons",
+        ] {
+            index.step_1150_index_launchd_labels(Path::new(dir));
+        }
+
+        // 4. Index Apple framework names: system services keep ~/Library state under their
+        //    framework name (`DifferentialPrivacy`, `SiriTTS`, `CoreSimulator`, ...).
+        for dir in [
+            "/System/Library/Frameworks",
+            "/System/Library/PrivateFrameworks",
+            "/Library/Developer/PrivateFrameworks",
+        ] {
+            index.step_1160_index_framework_names(Path::new(dir));
+        }
+
+        // 5. Index Homebrew Caskroom names if present
         for cask_dir in [
             Path::new("/opt/homebrew/Caskroom"),
             Path::new("/usr/local/Caskroom"),
@@ -247,6 +278,99 @@ impl OwnerIndex {
         }
     }
 
+    /// PROCEDURE DIVISION: `step_1150_index_launchd_labels()`
+    /// Indexes installed launchd job labels from their `<label>.plist` file names.
+    /// - `com.apple.<daemon>`: the daemon name becomes an owner (e.g. `familycircled`),
+    ///   because Apple daemons keep ~/Library state under names without a `com.apple.` prefix.
+    /// - Third-party labels are owned as exact bundle IDs only (never as a whole vendor),
+    ///   so a leftover helper daemon cannot shield an entire uninstalled vendor namespace.
+    pub fn step_1150_index_launchd_labels(&mut self, dir: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(label) = name.to_str().and_then(|n| n.strip_suffix(".plist")) else {
+                continue;
+            };
+            self.insert_launchd_label(label);
+        }
+    }
+
+    /// PROCEDURE DIVISION: `step_1160_index_framework_names()`
+    pub fn step_1160_index_framework_names(&mut self, dir: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".framework")) {
+                if stem.len() > 2 {
+                    self.insert_system_name(stem);
+                }
+            }
+        }
+    }
+
+    /// Owner check for an on-disk entry: the entry name itself, or — for vendor/company
+    /// folders such as `Application Support/Toge Productions/CoffeeTalk` — any of its
+    /// first 64 immediate children.
+    pub fn owns_path(&self, path: &Path) -> bool {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return true; // unnamed path: never treat as dangling
+        };
+        if self.has_owner(name) {
+            return true;
+        }
+        let is_dir = fs::symlink_metadata(path).map(|m| m.is_dir()).unwrap_or(false);
+        if !is_dir {
+            return false;
+        }
+        let Ok(children) = fs::read_dir(path) else {
+            return false;
+        };
+        children
+            .flatten()
+            .take(64)
+            .filter_map(|c| c.file_name().to_str().map(str::to_string))
+            .filter(|c| !c.starts_with('.'))
+            .any(|c| self.names_installed_app(&c))
+    }
+
+    /// Strict match used for children of vendor folders: the child must name an installed
+    /// app or bundle ID exactly (generic children like `Cache` or `logs` never match).
+    fn names_installed_app(&self, child: &str) -> bool {
+        let cleaned = strip_known_suffixes(child);
+        let lower = cleaned.to_ascii_lowercase();
+        let compact = normalize_token(cleaned);
+        self.bundle_ids.contains(&lower)
+            || (compact.len() >= 6 && self.installed_app_names.contains(&compact))
+    }
+
+    fn insert_system_name(&mut self, name: &str) {
+        self.system_names.insert(name.to_ascii_lowercase());
+        let compact = normalize_token(name);
+        if compact.len() > 2 {
+            self.system_names.insert(compact);
+        }
+    }
+
+    pub fn insert_launchd_label(&mut self, label: &str) {
+        let lower = label.trim().to_ascii_lowercase();
+        if lower.is_empty() || lower.starts_with('.') {
+            return;
+        }
+        if let Some(rest) = lower.strip_prefix("com.apple.") {
+            for segment in rest.split('.').filter(|p| p.len() > 2) {
+                if !is_generic_tld_or_token(segment) {
+                    self.insert_system_name(segment);
+                }
+            }
+            return;
+        }
+        self.bundle_ids.insert(lower);
+    }
+
     pub fn insert_bundle_id(&mut self, bundle_id: &str) {
         let lower = bundle_id.trim().to_ascii_lowercase();
         if lower.is_empty() {
@@ -294,6 +418,9 @@ impl OwnerIndex {
         let lower = trimmed.to_ascii_lowercase();
         self.app_names.insert(lower);
         let compact = normalize_token(trimmed);
+        if !self.indexing_system && compact.len() >= 6 {
+            self.installed_app_names.insert(compact.clone());
+        }
         if compact.len() >= 2 {
             self.app_names.insert(compact);
         }
@@ -326,6 +453,8 @@ impl OwnerIndex {
         if self.app_names.contains(&lower)
             || self.vendor_namespaces.contains(&lower)
             || self.cli_binaries.contains(&lower)
+            || self.system_names.contains(&lower)
+            || self.system_names.contains(&compact)
         {
             return true;
         }
@@ -333,20 +462,65 @@ impl OwnerIndex {
         if compact.len() >= 2
             && (self.app_names.contains(&compact)
                 || self.vendor_namespaces.contains(&compact)
-                || self.cli_binaries.contains(&compact))
+                || self.cli_binaries.contains(&compact)
+                || self.system_names.contains(&compact))
         {
             return true;
         }
 
-        let parts: Vec<&str> = lower.split('.').filter(|p| !p.is_empty()).collect();
-        if parts.len() >= 3 {
-            let vendor = parts[1];
-            let product = parts[2];
-            if self.vendor_namespaces.contains(vendor)
-                && (self.app_names.contains(product)
-                    || self.app_names.contains(&normalize_token(product)))
-            {
-                return true;
+        // Reverse-DNS vendor ownership: any `<tld>.<vendor>.*` entry (including team-ID and
+        // `group.` prefixed forms) is owned while that vendor has an installed app. This keeps
+        // vendor helpers such as `com.adobe.cc.Install` or `com.microsoft.EdgeUpdater` safe
+        // while the vendor's suite is installed. Errs toward keeping, never toward deleting.
+        for candidate in bundle_id_candidates(&lower) {
+            if let Some(vendor) = reverse_dns_vendor(&candidate) {
+                if self.vendor_namespaces.contains(vendor)
+                    || self.vendor_namespaces.contains(&normalize_token(vendor))
+                {
+                    return true;
+                }
+            }
+        }
+
+        // Product-only match for long, specific product segments whose vendor never appears in an
+        // installed bundle ID (e.g. Steam launchers: `com.TogeProductions.CoffeeTalk` while
+        // `Coffee Talk.app` is installed without a CFBundleIdentifier).
+        for candidate in bundle_id_candidates(&lower) {
+            if reverse_dns_vendor(&candidate).is_some() {
+                for product in candidate.split('.').skip(2) {
+                    let product = normalize_token(product);
+                    if product.len() >= 8
+                        && (self.app_names.contains(&product)
+                            || self
+                                .installed_app_names
+                                .iter()
+                                .any(|a| a.starts_with(&product)))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Free-form names (`Adobe Photoshop 2027 Settings`, `claude-cli-nodejs`): owned when a
+        // leading run of words names an installed app, vendor, or CLI binary.
+        if reverse_dns_vendor(&lower).is_none() {
+            let tokens: Vec<&str> = lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .collect();
+            let mut prefix = String::new();
+            for token in tokens {
+                prefix.push_str(token);
+                if prefix.len() < 3 || is_generic_tld_or_token(&prefix) {
+                    continue;
+                }
+                if self.app_names.contains(&prefix)
+                    || self.vendor_namespaces.contains(&prefix)
+                    || self.cli_binaries.contains(&prefix)
+                {
+                    return true;
+                }
             }
         }
 
@@ -460,6 +634,20 @@ fn bundle_id_candidates(lower: &str) -> Vec<String> {
     out
 }
 
+/// Returns the vendor segment of a reverse-DNS identifier (`com.adobe.cc` -> `adobe`).
+/// The first segment must look like a domain suffix (2–4 ASCII letters).
+fn reverse_dns_vendor(lower: &str) -> Option<&str> {
+    let mut parts = lower.split('.');
+    let tld = parts.next()?;
+    let vendor = parts.next()?;
+    let tld_like = (2..=4).contains(&tld.len()) && tld.chars().all(|c| c.is_ascii_lowercase());
+    if tld_like && vendor.len() > 2 && vendor != "apple" && !is_generic_tld_or_token(vendor) {
+        Some(vendor)
+    } else {
+        None
+    }
+}
+
 pub fn normalize_token(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -517,6 +705,85 @@ mod tests {
 
         assert!(!idx.has_owner("com.deleted.vaporware"));
         assert!(!idx.has_owner("Vaporware.savedState"));
+    }
+
+    #[test]
+    fn installed_vendor_helpers_and_settings_folders_are_owned() {
+        let mut idx = OwnerIndex::default();
+        // Installed: Photoshop 2027, Edge, Proton Drive, Maya; `claude` CLI on PATH.
+        idx.insert_name("Adobe Photoshop 2027");
+        idx.insert_bundle_id("com.adobe.Photoshop");
+        idx.insert_bundle_id("com.microsoft.edgemac");
+        idx.insert_bundle_id("ch.protonmail.drive");
+        idx.insert_bundle_id("com.autodesk.Maya");
+        idx.cli_binaries.insert("claude".to_string());
+
+        // Vendor helpers of installed suites (regression: flagged in the v0.1.0 audit)
+        assert!(idx.has_owner("com.adobe.cc.Install"));
+        assert!(idx.has_owner("com.adobe.crashreporter"));
+        assert!(idx.has_owner("com.microsoft.EdgeUpdater"));
+        assert!(idx.has_owner("2SB5Z68H26.ch.protonmail.protondrive"));
+        assert!(idx.has_owner("group.ch.protonmail.protondrive"));
+        assert!(idx.has_owner("com.autodesk.adsklicensingagent"));
+        // Free-form settings / cache folders
+        assert!(idx.has_owner("Adobe Photoshop 2027 Settings"));
+        assert!(idx.has_owner("claude-cli-nodejs"));
+
+        // Steam launcher without a bundle ID: product-only match on a specific name
+        idx.insert_name("Coffee Talk");
+        idx.insert_name("60 Seconds! Reatomized");
+        assert!(idx.has_owner("com.TogeProductions.CoffeeTalk.plist"));
+        assert!(idx.has_owner("com.Robot-Gentleman.60SecondsReatomized"));
+        idx.insert_name("SimCity 4 Deluxe");
+        assert!(idx.has_owner("com.aspyr.simcity4.steam.plist"));
+
+        // Uninstalled vendors stay dangling
+        assert!(!idx.has_owner("com.docker.docker"));
+        assert!(!idx.has_owner("group.com.docker"));
+        assert!(!idx.has_owner("Cursor"));
+        assert!(!idx.has_owner("cursor-compile-cache"));
+        assert!(!idx.has_owner("com.deleted.vaporware"));
+    }
+
+    #[test]
+    fn vendor_folder_owned_only_by_a_specific_installed_child() {
+        let base = std::env::temp_dir().join(format!("tgc_vendor_child_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let toge = base.join("Toge Productions");
+        let dead = base.join("Code");
+        fs::create_dir_all(toge.join("CoffeeTalk")).unwrap();
+        for child in ["Cache", "logs", "User", "Crashpad", "sentry", "autosave", "AddressBook"] {
+            fs::create_dir_all(dead.join(child)).unwrap();
+        }
+
+        let mut idx = OwnerIndex::default();
+        idx.insert_name("Coffee Talk");
+        idx.insert_name("Cache");
+        idx.insert_bundle_id("com.example.autosave"); // bundle product, not an app name
+        idx.cli_binaries.insert("sentry".to_string());
+        idx.indexing_system = true;
+        idx.insert_name("AddressBook"); // Apple app under /System: not a vendor-folder owner
+        idx.indexing_system = false;
+
+        assert!(idx.owns_path(&toge));
+        assert!(!idx.owns_path(&dead), "generic children must not shield a dead app folder");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn launchd_labels_own_apple_daemons_and_exact_helpers_only() {
+        let mut idx = OwnerIndex::default();
+        idx.insert_launchd_label("com.apple.familycircled");
+        idx.insert_launchd_label("com.apple.icloudmailagent");
+        idx.insert_launchd_label("com.docker.vmnetd");
+
+        assert!(idx.has_owner("familycircled"));
+        assert!(idx.has_owner("familycircled.plist"));
+        assert!(idx.has_owner("icloudmailagent"));
+        assert!(idx.has_owner("com.docker.vmnetd"));
+        // A leftover helper daemon must not shield the whole vendor namespace.
+        assert!(!idx.has_owner("com.docker.docker"));
     }
 
     #[test]

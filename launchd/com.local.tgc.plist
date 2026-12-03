@@ -10,6 +10,7 @@
         <!-- Update path if tgc is installed elsewhere (e.g., /opt/homebrew/bin/tgc) -->
         <string>/usr/local/bin/tgc</string>
         <string>check</string>
+        <string>--execute</string>
         <string>--no-color</string>
     </array>
 
