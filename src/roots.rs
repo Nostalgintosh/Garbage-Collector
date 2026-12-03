@@ -9,7 +9,7 @@
 //!   INPUT-OUTPUT SECTION.
 //!     FILE-CONTROL.
 //!       SELECT APP-ROOTS  ASSIGN TO "/Applications", "/System/Applications", "~/Applications".
-//!       SELECT PATH-BINS  ASSIGN TO "$PATH", "/opt/homebrew/bin", "/usr/local/bin", "/usr/libexec".
+//!       SELECT PATH-BINS  ASSIGN TO "$PATH" + default_bin_dirs() (Homebrew, ~/.*/bin, nvm, Python.framework, ...).
 //!       SELECT LAUNCHD    ASSIGN TO "/System/Library/Launch{Agents,Daemons}", "/Library/Launch{Agents,Daemons}".
 //!
 //! DATA DIVISION (WORKING-STORAGE).
@@ -92,12 +92,9 @@ impl OwnerIndex {
                 }
             }
         }
-        bin_dirs.insert(PathBuf::from("/opt/homebrew/bin"));
-        bin_dirs.insert(PathBuf::from("/usr/local/bin"));
-        bin_dirs.insert(home.join(".cargo").join("bin"));
-        bin_dirs.insert(home.join(".local").join("bin"));
-        // Apple per-user daemons (e.g. `icloudmailagent`) keep ~/Library state under their binary name.
-        bin_dirs.insert(PathBuf::from("/usr/libexec"));
+        // launchd starts jobs with a minimal PATH (/usr/bin:/bin:/usr/sbin:/sbin), so the
+        // standard install locations are always indexed, whatever $PATH holds.
+        bin_dirs.extend(default_bin_dirs(home));
 
         for dir in &bin_dirs {
             index.step_1120_scan_path_bins(dir);
@@ -634,6 +631,61 @@ fn bundle_id_candidates(lower: &str) -> Vec<String> {
     out
 }
 
+/// PROCEDURE DIVISION: standard CLI install locations, indexed independently of `$PATH`
+/// so unattended launchd runs see the same owners as an interactive shell.
+pub fn default_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/usr/local/go/bin",
+        "/usr/local/share/dotnet",
+        "/opt/local/bin", // MacPorts
+        "/Library/Apple/usr/bin",
+        "/System/Cryptexes/App/usr/bin",
+        // Apple per-user daemons (e.g. `icloudmailagent`) keep ~/Library state under their binary name.
+        "/usr/libexec",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+
+    for rel in ["go/bin", ".dotnet/tools", ".npm-global/bin", ".local/bin"] {
+        dirs.push(home.join(rel));
+    }
+
+    // Every `~/.<tool>/bin` (cargo, bun, deno, opencode, lmstudio, ...)
+    if let Ok(entries) = fs::read_dir(home) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|n| n.starts_with('.')) {
+                let bin = entry.path().join("bin");
+                if bin.is_dir() {
+                    dirs.push(bin);
+                }
+            }
+        }
+    }
+
+    // Versioned toolchains: every installed Python.framework and nvm Node version
+    for (base, suffix) in [
+        (PathBuf::from("/Library/Frameworks/Python.framework/Versions"), "bin"),
+        (home.join(".nvm/versions/node"), "bin"),
+    ] {
+        if let Ok(entries) = fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                let bin = entry.path().join(suffix);
+                if bin.is_dir() {
+                    dirs.push(bin);
+                }
+            }
+        }
+    }
+
+    dirs
+}
+
 /// Returns the vendor segment of a reverse-DNS identifier (`com.adobe.cc` -> `adobe`).
 /// The first segment must look like a domain suffix (2–4 ASCII letters).
 fn reverse_dns_vendor(lower: &str) -> Option<&str> {
@@ -769,6 +821,32 @@ mod tests {
         assert!(!idx.owns_path(&dead), "generic children must not shield a dead app folder");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn default_bin_dirs_cover_user_toolchains_without_path() {
+        let home = std::env::temp_dir().join(format!("tgc_bin_dirs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        for d in [".cargo/bin", ".opencode/bin", ".nvm/versions/node/v20.0.0/bin", "go/bin"] {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        fs::create_dir_all(home.join(".config")).unwrap(); // dot-dir without bin: ignored
+
+        let dirs = default_bin_dirs(&home);
+        for expected in [
+            home.join(".cargo/bin"),
+            home.join(".opencode/bin"),
+            home.join(".nvm/versions/node/v20.0.0/bin"),
+            home.join(".local/bin"),
+            home.join("go/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/libexec"),
+        ] {
+            assert!(dirs.contains(&expected), "missing {}", expected.display());
+        }
+        assert!(!dirs.contains(&home.join(".config/bin")));
+
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
