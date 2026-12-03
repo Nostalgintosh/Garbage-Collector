@@ -47,6 +47,16 @@ scripts/install.sh
 
 Builds, signs with a stable identity (identifier `com.local.tgc`), and installs to `~/.local/bin/tgc`. macOS remembers privacy approvals by code signature; the default ad-hoc signature changes on every rebuild, so an unsigned reinstall re-prompts for access to other apps' data. A self-signed certificate named `tgc Local Code Signing` in the login keychain is enough (Keychain Access → Certificate Assistant → Create a Certificate, type *Code Signing*), or set `TGC_SIGN_IDENTITY`.
 
+## Terminal interface
+
+Type `tgc` in an interactive macOS terminal to open the framed menu. Use
+**↑/↓** or **k/j** to select a report, **Enter** to open it, **b** to return to
+the menu, and **q** to quit. Report views use the same scroll keys as the menu.
+
+The menu shows ledger status, protected rules, and a dry-run Library check.
+Use explicit subcommands for changes to the ledger, sweep, restore, or purge.
+Bare `tgc` with redirected input or output prints the usual CLI help.
+
 ## 30-Day Soak Test & Usage
 
 ```bash

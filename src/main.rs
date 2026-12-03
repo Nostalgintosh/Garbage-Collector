@@ -47,6 +47,8 @@ mod restore;
 mod roots;
 mod scanner;
 mod sweeper;
+#[cfg(target_os = "macos")]
+mod tui;
 
 use std::env;
 use std::path::PathBuf;
@@ -98,6 +100,17 @@ impl JobState {
 // ======================================================================
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    if tui::should_launch() {
+        return match tui::run() {
+            Ok(()) => ExitCode::from(RC_OK),
+            Err(err) => {
+                eprintln!("tgc: terminal interface: {err}");
+                ExitCode::from(RC_SEVERE_ERR)
+            }
+        };
+    }
+
     let parsed = match cli::parse_env() {
         Ok(c) => c,
         Err(err) => {

@@ -112,3 +112,9 @@ Reviewed by / date:     ____________________________
 - The [design discussion](docs/design-discussion.md) is an original summary of TGC's behavior, validation, platform scope, and release conventions. The documentation update adds no external code, assets, dependencies, or tools.
 
 The release version update introduces no new dependencies, tools, or third-party material. The governing license texts and Cargo license expression continue to declare the choice of MIT or Apache 2.0.
+
+### Terminal interface update based on y2026.2 SV v0.2.0
+
+- Reviewed the macOS terminal interface, interactive launch condition, and read-only command routing against the existing CLI entry point.
+- The interface uses original Rust code, the Rust standard library, and the macOS system `stty` command. It adds no external crates, bundled tools, or imported assets.
+- The governing MIT and Apache 2.0 texts and the Cargo license expression continue to apply.
