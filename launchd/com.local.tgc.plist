@@ -7,11 +7,12 @@
 
     <key>ProgramArguments</key>
     <array>
-        <!-- Update path if tgc is installed elsewhere (e.g., /opt/homebrew/bin/tgc) -->
-        <string>/usr/local/bin/tgc</string>
-        <string>check</string>
-        <string>--execute</string>
-        <string>--no-color</string>
+        <!-- launchd does not expand ~ or $HOME, so /bin/sh resolves the per-user install
+             at ~/.local/bin/tgc. Edit the path if tgc is installed elsewhere.
+             Unattended runs only ever use `check --execute` (never `sweep`). -->
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>exec "$HOME/.local/bin/tgc" check --execute --no-color</string>
     </array>
 
     <!-- Run once every hour (3600 seconds) to track newly dangling references -->
