@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-MAC
-//!   VERSION:      y2026.1 SV v0.00.1-alpha
+//!   VERSION:      y2026.1 SV v0.00.2-alpha
 //!   DATE-WRITTEN: 2026-12-02
 //!   REMARKS:      THE GARBAGE COLLECTOR (TGC) — MACOS EDITION.
 //!                 TREATS ~/Library METADATA LIKE RUST OWNERSHIP WITH A
@@ -31,7 +31,8 @@
 //!   guard::step_1900_verify_root_floor()
 //!   step_2000_scan_library()
 //!   step_3000_update_ledger()
-//!   step_4000_sweep_expired() -> guard::step_4100 / step_4200
+//!   step_3900_reorg_ledger()
+//!   step_4000_sweep_expired() -> guard::step_4100 / step_4200 / sweeper::step_4300
 //!   step_9000_emit_sysprint()
 //! ======================================================================
 
@@ -286,6 +287,12 @@ fn submit_sweep_job(
                     Ok(()) => RC_OK,
                     Err(rc) => rc,
                 }
+            })
+            .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
+        )
+        .step(
+            Step::exec("STEP3900", "TGC-REORG", |s: &mut JobState| {
+                step_3900_reorg_ledger(s, execute, verbose, printer)
             })
             .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
         )
@@ -625,8 +632,47 @@ fn step_3000_update_ledger(
     }
 }
 
+/// `step_3900_reorg_ledger()` — VSAM-style `ledger.dat` reorganization before sweeping:
+/// drops ghost entries that no longer exist on disk, merges duplicates (keeping earliest epoch),
+/// and atomically rewrites `ledger.dat` when executing.
+fn step_3900_reorg_ledger(
+    state: &mut JobState,
+    persist: bool,
+    verbose: bool,
+    printer: &Printer,
+) -> u8 {
+    let report = state.ledger.reorg();
+    if report.ghosts_dropped > 0 || report.duplicates_merged > 0 {
+        printer.status(
+            "Reorg",
+            &format!(
+                "ledger.dat compacted ({} ghost(s) dropped, {} duplicate(s) merged, {} active)",
+                report.ghosts_dropped, report.duplicates_merged, report.active_records
+            ),
+        );
+        if persist {
+            if let Err(err) = state.ledger.save(&state.fds.ledger_file) {
+                printer.emit(
+                    &Diagnostic::error(format!(
+                        "atomic rewrite of FD LEDGER-FILE failed during REORG: {err}"
+                    ))
+                    .code("E0101")
+                    .location(shorten_home(&state.fds.ledger_file, &state.home)),
+                );
+                return RC_SEVERE_ERR;
+            }
+        }
+    } else if verbose {
+        printer.status(
+            "Reorg",
+            &format!("ledger.dat already compact ({} active)", report.active_records),
+        );
+    }
+    RC_OK
+}
+
 /// `step_4000_sweep_expired()` — Runs `TGC-GUARD` (`step_4100` + `step_4200`),
-/// checks `lsof`, and stages expired references into `~/.tgc_trash/<ts>/`.
+/// checks `lsof`, and compacts expired references into `.tar.gz` archives via `step_4300`.
 fn step_4000_sweep_expired(
     state: &mut JobState,
     opts: SweepOptions,
@@ -696,14 +742,14 @@ fn step_4000_sweep_expired(
     for entry in &state.sweep.staged {
         if state.sweep.dry_run {
             printer.emit(
-                &Diagnostic::warning("would stage dangling reference into ~/.tgc_trash (dry-run)")
+                &Diagnostic::warning("would compact dangling reference to .tar.gz in ~/.tgc_trash (dry-run)")
                     .code("W0201")
                     .location(shorten_home(&entry.path, &state.home))
                     .note(format!("size: {}", format_bytes(entry.size_bytes))),
             );
         } else {
             printer.status(
-                "Trashed",
+                "Compacted",
                 &format!(
                     "{} ({})",
                     shorten_home(&entry.path, &state.home),
@@ -751,9 +797,10 @@ fn step_4000_sweep_expired(
         printer.status(
             "Finished",
             &format!(
-                "staged {} item(s) into ~/.tgc_trash ({} reclaimable; {} waiting TTL, {} in-use, {} error(s))",
+                "compacted {} item(s) into ~/.tgc_trash ({} -> {} .tar.gz; {} waiting TTL, {} in-use, {} error(s))",
                 state.sweep.staged.len(),
                 format_bytes(state.sweep.bytes_reclaimed),
+                format_bytes(state.sweep.bytes_archived),
                 state.sweep.skipped_ttl.len(),
                 state.sweep.skipped_in_use.len(),
                 state.sweep.errors.len(),

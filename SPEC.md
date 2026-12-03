@@ -1,6 +1,6 @@
 # Technical Specification: The Garbage Collector (`tgc`) — macOS Edition
 
-**Version:** `y2026.1 SV v0.00.1-alpha`
+**Version:** `y2026.1 SV v0.00.2-alpha`
 
 ## 1. Philosophy & Design ("Acts Like Rust")
 **The Garbage Collector (`tgc`)** treats the macOS filesystem like Rust's memory model:
@@ -58,7 +58,7 @@ tgc/
 4. **Zero-Root Abort (`RC = 12`):** `step_1000_index_roots()` aborts the batch job if fewer than **10** active `.app` bundles are indexed.
 5. **Max Sweep Cap (`RC = 12`):** `step_4000_sweep_expired()` refuses to execute if a run exceeds **15 items** or **2 GiB** without explicit `--force`.
 6. **Canonical Path Lock:** Resolves `std::fs::canonicalize()` and rejects symlinks before any move or `remove_dir_all`, asserting strict containment inside `$HOME/Library/` (for sweeps) or `~/.tgc_trash/` (for purges).
-7. **Reversible Two-Tier Deletion:** `tgc sweep --execute` stages to `~/.tgc_trash/<timestamp>/` with `manifest.dat`; permanent deletion only happens via `tgc purge --execute` after 7 days (or `--force`).
+7. **Archive-Before-Purge & Ledger `REORG`:** Before sweeping, `step_3900_reorg_ledger()` compacts `ledger.dat` (dropping ghost entries and deduplicating paths, keeping earliest `orphaned_epoch`). On `tgc sweep --execute`, `step_4300_compact_and_drop()` compresses each locked target into `~/.tgc_trash/<timestamp>/<timestamp>_<name>.tar.gz` via native `/usr/bin/tar` before deleting the original, keeping a compact 7-day restorable backup (`tgc restore` extracts via `tar -xzf` and marks `[P]`).
 
 ---
 
@@ -66,7 +66,7 @@ tgc/
 
 ### Program Structure (COBOL Divisions)
 `src/main.rs` and core modules follow explicit COBOL division headers and numbered procedural paragraphs:
-* **IDENTIFICATION DIVISION:** Module-level doc header (`//! PROGRAM-ID: TGC-MAC`, `//! VERSION: y2026.1 SV v0.00.1-alpha`).
+* **IDENTIFICATION DIVISION:** Module-level doc header (`//! PROGRAM-ID: TGC-MAC`, `//! VERSION: y2026.1 SV v0.00.2-alpha`).
 * **ENVIRONMENT DIVISION:** `FileDescriptors` mapping `LEDGER-FILE` (`ledger.dat`), `AUDIT-FILE` (`audit.log`), `IGNORE-FILE` (`ignore.dat`), and `TRASH-DIR` (`~/.tgc_trash`).
 * **DATA DIVISION (`WORKING-STORAGE`):** Fixed-width `LedgerRecord` with `PIC` clauses (`status: u8 // PIC X(01)`, `orphaned_epoch: u64 // PIC 9(10)`, `last_seen_epoch: u64 // PIC 9(10)`, `size_bytes: u64 // PIC 9(15)`, `identifier: String // PIC X(64)`, `path: PathBuf // PIC X(256)`).
 * **PROCEDURE DIVISION:** Sequential numbered paragraphs orchestrated via `src/jcl.rs` (`Job`, `Dd`, `Disp`, `Step`, `Cond`):

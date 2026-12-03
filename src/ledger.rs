@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-LEDGER
-//!   VERSION:      y2026.1 SV v0.00.1-alpha
+//!   VERSION:      y2026.1 SV v0.00.2-alpha
 //!   REMARKS:      FIXED-WIDTH FLAT-FILE LEDGER (`ledger.dat`),
 //!                 IGNORE LIST (`ignore.dat`), AND 30-HOUR TTL ENGINE.
 //!
@@ -273,11 +273,19 @@ pub struct ReconcileReport {
     pub resurrected: Vec<LedgerRecord>,
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct ReorgReport {
+    pub ghosts_dropped: usize,
+    pub duplicates_merged: usize,
+    pub active_records: usize,
+}
+
 #[derive(Default, Debug)]
 pub struct Ledger {
     pub quarantined: BTreeMap<PathBuf, LedgerRecord>,
     pub protected: BTreeMap<String, LedgerRecord>,
     pub external_ignores: BTreeSet<String>,
+    pub load_duplicates_merged: usize,
 }
 
 // ======================================================================
@@ -317,7 +325,19 @@ impl Ledger {
             let record = LedgerRecord::from_fixed_line(line, line_no)?;
             match record.status {
                 STATUS_QUARANTINED => {
-                    ledger.quarantined.insert(record.path.clone(), record);
+                    if let Some(existing) = ledger.quarantined.get_mut(&record.path) {
+                        // Deduplicate: preserve earliest orphaned_epoch and latest last_seen_epoch
+                        existing.orphaned_epoch =
+                            existing.orphaned_epoch.min(record.orphaned_epoch);
+                        if record.last_seen_epoch >= existing.last_seen_epoch {
+                            existing.last_seen_epoch = record.last_seen_epoch;
+                            existing.size_bytes = record.size_bytes;
+                            existing.identifier = record.identifier;
+                        }
+                        ledger.load_duplicates_merged += 1;
+                    } else {
+                        ledger.quarantined.insert(record.path.clone(), record);
+                    }
                 }
                 STATUS_PROTECTED => {
                     ledger.protected.insert(record.identifier.clone(), record);
@@ -422,6 +442,49 @@ impl Ledger {
 
     pub fn unprotect(&mut self, target: &str) -> bool {
         self.protected.remove(target).is_some()
+    }
+
+    /// 5000-REORG-LEDGER (VSAM-style dataset reorganization)
+    /// 1. Drops ghost entries whose target path no longer exists on disk.
+    /// 2. Deduplicates any paths that resolve to the same canonical path (keeping earliest epoch).
+    pub fn reorg(&mut self) -> ReorgReport {
+        let mut ghosts_dropped = 0usize;
+        let mut duplicates_merged = self.load_duplicates_merged;
+        self.load_duplicates_merged = 0;
+
+        let mut cleaned: BTreeMap<PathBuf, LedgerRecord> = BTreeMap::new();
+        let mut canonical_map: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+
+        for (path, record) in std::mem::take(&mut self.quarantined) {
+            if fs::symlink_metadata(&path).is_err() {
+                ghosts_dropped += 1;
+                continue;
+            }
+
+            let canon_key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if let Some(existing_key) = canonical_map.get(&canon_key) {
+                if let Some(existing) = cleaned.get_mut(existing_key) {
+                    existing.orphaned_epoch = existing.orphaned_epoch.min(record.orphaned_epoch);
+                    if record.last_seen_epoch >= existing.last_seen_epoch {
+                        existing.last_seen_epoch = record.last_seen_epoch;
+                        existing.size_bytes = record.size_bytes;
+                    }
+                }
+                duplicates_merged += 1;
+            } else {
+                canonical_map.insert(canon_key, path.clone());
+                cleaned.insert(path, record);
+            }
+        }
+
+        let active_records = cleaned.len();
+        self.quarantined = cleaned;
+
+        ReorgReport {
+            ghosts_dropped,
+            duplicates_merged,
+            active_records,
+        }
     }
 
     /// 4000-RECONCILE-RECORDS
@@ -639,5 +702,59 @@ mod tests {
 
         let _ = fs::remove_file(&ledger_tmp);
         let _ = fs::remove_file(&ignore_tmp);
+    }
+
+    #[test]
+    fn reorg_drops_ghosts_and_deduplicates_keeping_earliest_epoch() {
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("tgc_reorg_test_{pid}"));
+        let _ = fs::remove_dir_all(&base);
+        let live_path = base.join("Library/Caches/com.live.orphan");
+        let ghost_path = base.join("Library/Caches/com.already.deleted");
+        fs::create_dir_all(&live_path).unwrap();
+
+        let ledger_tmp = base.join("ledger.dat");
+        let rec_early = LedgerRecord::new_quarantined(
+            live_path.clone(),
+            "com.live.orphan".into(),
+            1_000_000,
+            1_000_500,
+            512,
+        );
+        let rec_late_dup = LedgerRecord::new_quarantined(
+            live_path.clone(),
+            "com.live.orphan".into(),
+            1_050_000,
+            1_060_000,
+            1024,
+        );
+        let rec_ghost = LedgerRecord::new_quarantined(
+            ghost_path,
+            "com.already.deleted".into(),
+            1_000_000,
+            1_000_000,
+            256,
+        );
+
+        let raw = format!(
+            "{LEDGER_HEADER}\n{}\n{}\n{}\n",
+            rec_late_dup.to_fixed_line(),
+            rec_early.to_fixed_line(),
+            rec_ghost.to_fixed_line(),
+        );
+        fs::write(&ledger_tmp, raw).unwrap();
+
+        let mut loaded = Ledger::load(&ledger_tmp).unwrap();
+        let report = loaded.reorg();
+
+        assert_eq!(report.ghosts_dropped, 1);
+        assert_eq!(report.duplicates_merged, 1);
+        assert_eq!(report.active_records, 1);
+        let kept = loaded.quarantined.get(&live_path).unwrap();
+        assert_eq!(kept.orphaned_epoch, 1_000_000, "must preserve earliest orphaned_epoch");
+        assert_eq!(kept.last_seen_epoch, 1_060_000);
+        assert_eq!(kept.size_bytes, 1024);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

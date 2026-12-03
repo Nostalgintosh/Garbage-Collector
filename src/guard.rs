@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-GUARD
-//!   VERSION:      y2026.1 SV v0.00.1-alpha
+//!   VERSION:      y2026.1 SV v0.00.2-alpha
 //!   PURPOSE:      CIRCUIT BREAKERS & BLAST-RADIUS LOCKS FOR TGC-MAC.
 //!
 //! DATA DIVISION — WORKING-STORAGE SECTION.
@@ -120,7 +120,7 @@ pub fn step_4200_canonical_path_lock(target: &Path, home_dir: &Path) -> Result<P
 pub fn step_4210_canonical_trash_lock(target: &Path, trash_dir: &Path) -> Result<PathBuf, u8> {
     let meta = fs::symlink_metadata(target).map_err(|e| {
         eprintln!(
-            "error[GC017]: cannot stat trash target {}: {}",
+            "error[GC021]: cannot stat trash target {}: {}",
             target.display(),
             e
         );
@@ -129,7 +129,7 @@ pub fn step_4210_canonical_trash_lock(target: &Path, trash_dir: &Path) -> Result
 
     if meta.file_type().is_symlink() {
         eprintln!(
-            "error[GC018]: trash lock rejected symlink: {}",
+            "error[GC022]: trash lock rejected symlink: {}",
             target.display()
         );
         return Err(RC_SEVERE);
@@ -140,7 +140,7 @@ pub fn step_4210_canonical_trash_lock(target: &Path, trash_dir: &Path) -> Result
 
     if !canon_target.starts_with(&canon_trash) || canon_target == canon_trash {
         eprintln!(
-            "error[GC019]: trash lock violation — {} escapes ~/.tgc_trash jail",
+            "error[GC023]: trash lock violation — {} escapes ~/.tgc_trash jail",
             canon_target.display()
         );
         return Err(RC_SEVERE);

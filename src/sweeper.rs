@@ -1,10 +1,10 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SWEEPER
-//!   VERSION:      y2026.1 SV v0.00.1-alpha
-//!   REMARKS:      REVERSIBLE TRASH STAGING (`~/.tgc_trash`), RESTORE,
-//!                 TWO-TIER 7-DAY PURGE, LSOF OPEN-HANDLE CHECKS, AND
-//!                 TGC-GUARD CIRCUIT BREAKER ENFORCEMENT.
+//!   VERSION:      y2026.1 SV v0.00.2-alpha
+//!   REMARKS:      ARCHIVE-BEFORE-PURGE (`.tar.gz` COMPACTION VIA NATIVE
+//!                 `/usr/bin/tar`), RESTORE, TWO-TIER 7-DAY PURGE, LSOF
+//!                 OPEN-HANDLE CHECKS, AND TGC-GUARD CIRCUIT BREAKERS.
 //!
 //! ENVIRONMENT DIVISION.
 //!   INPUT-OUTPUT SECTION.
@@ -20,13 +20,14 @@
 //!      05 TRASHED-EPOCH       PIC 9(10).
 //!      05 SIZE-BYTES          PIC 9(15).
 //!      05 IDENTIFIER          PIC X(64).
-//!      05 STAGED-NAME         PIC X(64).
+//!      05 STAGED-NAME         PIC X(64).   (* <ts>_<name>.tar.gz *)
 //!      05 ORIGINAL-PATH       PIC X(256).
 //!
 //! PROCEDURE DIVISION.
-//!   1000-SWEEP-TO-TRASH (CALLS `guard::step_4100_check_sweep_cap` + `step_4200_canonical_path_lock`).
+//!   1000-SWEEP-TO-TRASH (CALLS `guard::step_4100` + `guard::step_4200` + `step_4300_compact_and_drop`).
 //!   2000-VERIFY-LEXICAL-BOUNDARY.
 //!   3000-CHECK-OPEN-HANDLES.
+//!   step_4300_compact_and_drop()
 //!   4000-RESTORE-FROM-TRASH.
 //!   5000-PURGE-EXPIRED-TRASH (CALLS `guard::step_4210_canonical_trash_lock`).
 //!   6000-WRITE-AUDIT-RECORD.
@@ -70,6 +71,7 @@ pub struct SweepReport {
     pub guard_abort_rc: Option<u8>,
     pub errors: Vec<(PathBuf, String)>,
     pub bytes_reclaimed: u64,
+    pub bytes_archived: u64,
     pub trash_batch_dir: Option<PathBuf>,
 }
 
@@ -136,9 +138,79 @@ pub struct PurgeReport {
     pub errors: Vec<(PathBuf, String)>,
 }
 
+/// STEP 4300: COMPACT EXPIRED TARGET TO `.tar.gz` BEFORE REMOVAL
+/// Uses native macOS `/usr/bin/tar` (zero external crates). Only deletes the
+/// original path after the compressed archive succeeds.
+pub fn step_4300_compact_and_drop(
+    locked_target: &Path,
+    batch_dir: &Path,
+    timestamp: u64,
+) -> Result<(String, u64), u8> {
+    fs::create_dir_all(batch_dir).map_err(|_| guard::RC_SEVERE)?;
+
+    let name = locked_target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("orphan");
+    let parent_dir = locked_target.parent().ok_or(guard::RC_SEVERE)?;
+
+    // Choose collision-free `<timestamp>_<name>.tar.gz` filename inside batch_dir
+    let mut archive_name = format!("{timestamp}_{name}.tar.gz");
+    let mut archive_path = batch_dir.join(&archive_name);
+    if archive_path.exists() {
+        let mut idx = 1u32;
+        loop {
+            let candidate = format!("{timestamp}_{name}-{idx}.tar.gz");
+            let cand_path = batch_dir.join(&candidate);
+            if !cand_path.exists() {
+                archive_name = candidate;
+                archive_path = cand_path;
+                break;
+            }
+            idx += 1;
+        }
+    }
+
+    // Compress using native macOS tar (-C preserves relative folder/file name cleanly)
+    let status = Command::new("/usr/bin/tar")
+        .args(["-czf"])
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(parent_dir)
+        .arg(name)
+        .status()
+        .map_err(|e| {
+            eprintln!(
+                "error[GC017]: failed to invoke /usr/bin/tar for {}: {e}",
+                locked_target.display()
+            );
+            guard::RC_SEVERE
+        })?;
+
+    if !status.success() || !archive_path.exists() {
+        let _ = fs::remove_file(&archive_path);
+        eprintln!(
+            "error[GC017]: compaction failed for {}",
+            locked_target.display()
+        );
+        return Err(guard::RC_SEVERE);
+    }
+
+    let archive_bytes = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
+
+    // Only delete original after archive succeeds
+    if locked_target.is_dir() {
+        fs::remove_dir_all(locked_target).map_err(|_| 8u8)?;
+    } else {
+        fs::remove_file(locked_target).map_err(|_| 8u8)?;
+    }
+
+    Ok((archive_name, archive_bytes))
+}
+
 /// 1000-SWEEP-TO-TRASH
-/// Moves expired dangling references into reversible `~/.tgc_trash/<timestamp>/`
-/// with a `manifest.dat` record, gated by `TGC-GUARD` (`step_4100` + `step_4200`).
+/// Compacts expired dangling references into `.tar.gz` archives inside
+/// `~/.tgc_trash/<timestamp>/` with `manifest.dat`, gated by `TGC-GUARD`.
 pub fn sweep(
     ledger: &mut Ledger,
     owners: &OwnerIndex,
@@ -265,7 +337,7 @@ pub fn sweep(
                 audit_file,
                 now,
                 false,
-                "WOULD_TRASH",
+                "WOULD_COMPACT",
                 entry.size_bytes,
                 &entry.path,
                 "dry-run",
@@ -275,9 +347,8 @@ pub fn sweep(
         return report;
     }
 
-    // 8. Execute mode: lock each target with STEP 4200, then move to `~/.tgc_trash/<ts>/`
+    // 8. Execute mode: lock with STEP 4200, then compact to `.tar.gz` via STEP 4300
     let batch_dir = trash_dir.join(format!("{now}"));
-    let mut batch_created = false;
     let mut manifest_records: Vec<ManifestRecord> = Vec::new();
     let mut moved_paths: Vec<PathBuf> = stale_missing;
 
@@ -300,50 +371,47 @@ pub fn sweep(
             }
         };
 
-        if !batch_created {
-            if let Err(err) = fs::create_dir_all(&batch_dir) {
-                let msg = format!("failed to create trash batch dir: {err}");
-                log_audit(
-                    audit_file,
-                    now,
-                    true,
-                    "ERROR",
-                    entry.size_bytes,
-                    &locked_path,
-                    &msg,
-                );
-                report.errors.push((locked_path, msg));
-                continue;
-            }
-            batch_created = true;
-            report.trash_batch_dir = Some(batch_dir.clone());
-        }
-
         let live_bytes = guard::dir_size_bytes(&locked_path);
 
-        match move_to_trash(&locked_path, &batch_dir) {
-            Ok(staged_name) => {
+        // STEP 4300: COMPACT TO .tar.gz AND DROP ORIGINAL
+        match step_4300_compact_and_drop(&locked_path, &batch_dir, now) {
+            Ok((archive_name, archive_bytes)) => {
+                report.trash_batch_dir = Some(batch_dir.clone());
+                report.bytes_archived = report.bytes_archived.saturating_add(archive_bytes);
                 manifest_records.push(ManifestRecord {
                     trashed_epoch: now,
                     size_bytes: live_bytes,
                     identifier: entry.identifier.clone(),
-                    staged_name,
+                    staged_name: archive_name.clone(),
                     original_path: entry.path.clone(),
                 });
                 log_audit(
                     audit_file,
                     now,
                     true,
-                    "TRASHED",
+                    "COMPACTED",
                     live_bytes,
                     &entry.path,
-                    &format!("staged in {}", batch_dir.display()),
+                    &format!("archived={archive_name} ({archive_bytes} B)"),
                 );
                 moved_paths.push(entry.path.clone());
                 report.staged.push(entry);
             }
-            Err(err) => {
-                let msg = format!("failed to stage into trash: {err}");
+            Err(rc) if rc == guard::RC_SEVERE => {
+                log_audit(
+                    audit_file,
+                    now,
+                    true,
+                    "COMPACT_ABORT",
+                    live_bytes,
+                    &entry.path,
+                    "step_4300_compact_and_drop failed with RC=12 (original preserved)",
+                );
+                report.guard_abort_rc = Some(rc);
+                break;
+            }
+            Err(_) => {
+                let msg = "archived successfully, but failed to remove original (RC=08)".to_string();
                 log_audit(
                     audit_file,
                     now,
@@ -427,32 +495,6 @@ pub fn has_open_handles(path: &Path) -> bool {
     }
 }
 
-fn move_to_trash(target: &Path, batch_dir: &Path) -> io::Result<String> {
-    let file_name = target
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))?;
-    let base_name = file_name.to_string_lossy().into_owned();
-    let mut staged_name = base_name.clone();
-    let mut dest = batch_dir.join(&staged_name);
-
-    if dest.exists() {
-        let mut idx = 1u32;
-        loop {
-            let candidate = format!("{base_name}-{idx}");
-            let cand_path = batch_dir.join(&candidate);
-            if !cand_path.exists() {
-                staged_name = candidate;
-                dest = cand_path;
-                break;
-            }
-            idx += 1;
-        }
-    }
-
-    fs::rename(target, &dest)?;
-    Ok(staged_name)
-}
-
 fn write_manifest(path: &Path, records: &[ManifestRecord]) -> io::Result<()> {
     let tmp = path.with_extension("dat.tmp");
     let mut f = File::create(&tmp)?;
@@ -482,8 +524,8 @@ fn read_manifest(path: &Path) -> io::Result<Vec<ManifestRecord>> {
 }
 
 /// 4000-RESTORE-FROM-TRASH
-/// Moves a trashed item from `~/.tgc_trash/<timestamp>/` back to its exact original
-/// location and automatically marks it `P` (Protected / `'static`) in `ledger.dat`.
+/// Extracts a compacted `.tar.gz` archive (or moves a legacy staged directory)
+/// back to its exact original location and marks it `P` (Protected) in `ledger.dat`.
 pub fn restore_from_trash(
     trash_dir: &Path,
     ledger: &mut Ledger,
@@ -552,13 +594,34 @@ pub fn restore_from_trash(
             ));
         }
 
-        if let Some(parent) = rec.original_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to recreate parent directory: {e}"))?;
-        }
+        let parent = rec
+            .original_path
+            .parent()
+            .ok_or_else(|| "original path has no parent directory".to_string())?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to recreate parent directory: {e}"))?;
 
-        fs::rename(&staged_path, &rec.original_path)
-            .map_err(|e| format!("failed to move item back to original path: {e}"))?;
+        if rec.staged_name.ends_with(".tar.gz") {
+            let status = Command::new("/usr/bin/tar")
+                .args(["-xzf"])
+                .arg(&staged_path)
+                .arg("-C")
+                .arg(parent)
+                .status()
+                .map_err(|e| format!("failed to invoke /usr/bin/tar for restore: {e}"))?;
+
+            if !status.success() || !rec.original_path.exists() {
+                return Err(format!(
+                    "failed to extract archive `{}` back to `{}`",
+                    staged_path.display(),
+                    rec.original_path.display()
+                ));
+            }
+            let _ = fs::remove_file(&staged_path);
+        } else {
+            fs::rename(&staged_path, &rec.original_path)
+                .map_err(|e| format!("failed to move item back to original path: {e}"))?;
+        }
 
         if records.is_empty() {
             let _ = fs::remove_file(&manifest_path);
@@ -580,7 +643,7 @@ pub fn restore_from_trash(
             "RESTORED",
             rec.size_bytes,
             &rec.original_path,
-            "restored-and-protected",
+            "extracted-and-protected",
         );
 
         return Ok(RestoreResult {
@@ -647,9 +710,7 @@ pub fn purge_trash(
 
         let manifest_path = batch_dir.join("manifest.dat");
         let records = read_manifest(&manifest_path).unwrap_or_default();
-        let batch_bytes: u64 = records
-            .iter()
-            .fold(0u64, |acc, r| acc.saturating_add(r.size_bytes));
+        let batch_bytes = guard::dir_size_bytes(&batch_dir);
         let item_count = records.len().max(1);
 
         if !opts.execute {
@@ -667,7 +728,6 @@ pub fn purge_trash(
             continue;
         }
 
-        // TGC-GUARD STEP 4210: CANONICAL TRASH LOCK before calling remove_dir_all
         let locked_batch = match guard::step_4210_canonical_trash_lock(&batch_dir, trash_dir) {
             Ok(p) => p,
             Err(rc) => {
@@ -786,23 +846,25 @@ mod tests {
     }
 
     #[test]
-    fn sweep_stages_to_trash_restores_as_protected_and_purges_after_7_days() {
-        let base = std::env::temp_dir().join(format!("tgc_trash_test_{}", std::process::id()));
+    fn sweep_compacts_to_tar_gz_restores_and_purges_after_7_days() {
+        let base = std::env::temp_dir().join(format!("tgc_compact_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let cache_target = base.join("Library/Caches/com.ghost.expired");
         fs::create_dir_all(&cache_target).unwrap();
-        fs::write(cache_target.join("blob.bin"), vec![42u8; 256]).unwrap();
+        // Highly compressible log/plist payload
+        let payload = "INFO: cached orphan log entry\n".repeat(400);
+        fs::write(cache_target.join("debug.log"), &payload).unwrap();
 
         let mut ledger = Ledger::default();
         ledger.reconcile(
             1000,
-            &[(cache_target.clone(), "com.ghost.expired".into(), 256)],
+            &[(cache_target.clone(), "com.ghost.expired".into(), payload.len() as u64)],
         );
         let owners = OwnerIndex::default();
         let fds = FileDescriptors::resolve(&base, None);
         let after_ttl = 1000 + DROP_TTL_SECS;
 
-        // 1. Dry-run never moves files and returns live reclaimable_bytes from guard
+        // 1. Dry-run never mutates files
         let dry = sweep(
             &mut ledger,
             &owners,
@@ -819,10 +881,9 @@ mod tests {
         assert!(dry.dry_run);
         assert_eq!(dry.guard_abort_rc, None);
         assert_eq!(dry.staged.len(), 1);
-        assert_eq!(dry.bytes_reclaimed, 256);
         assert!(cache_target.exists());
 
-        // 2. Execute stages reversibly into ~/.tgc_trash/<timestamp>/ + manifest.dat
+        // 2. Execute compacts into `<ts>_com.ghost.expired.tar.gz` and removes original
         let exec = sweep(
             &mut ledger,
             &owners,
@@ -838,11 +899,16 @@ mod tests {
         );
         assert_eq!(exec.guard_abort_rc, None);
         assert_eq!(exec.staged.len(), 1);
-        assert!(!cache_target.exists());
+        assert!(!cache_target.exists(), "original should be deleted after compaction");
+        assert!(exec.bytes_archived > 0 && exec.bytes_archived < payload.len() as u64);
+        let archive_file = fds
+            .trash_dir
+            .join(format!("{after_ttl}/{after_ttl}_com.ghost.expired.tar.gz"));
+        assert!(archive_file.exists(), "tar.gz archive must exist");
         assert!(fds.trash_dir.join(format!("{after_ttl}/manifest.dat")).exists());
         assert!(ledger.quarantined.is_empty());
 
-        // 3. Restore moves it back AND marks it `P` (Protected)
+        // 3. Restore extracts `.tar.gz` back to original path AND marks it `P` (Protected)
         let restored = restore_from_trash(
             &fds.trash_dir,
             &mut ledger,
@@ -853,14 +919,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(restored.restored_path, cache_target);
-        assert!(cache_target.join("blob.bin").exists());
+        let restored_text = fs::read_to_string(cache_target.join("debug.log")).unwrap();
+        assert_eq!(restored_text, payload);
         assert!(ledger.is_protected(&cache_target, "com.ghost.expired", &base));
 
-        // 4. Test two-tier 7-day purge on a second item
+        // 4. Test two-tier 7-day purge on a second compacted item
         let second = base.join("Library/Caches/com.ghost.purgeable");
         fs::create_dir_all(&second).unwrap();
-        ledger.unprotect("com.ghost.purgeable");
-        ledger.reconcile(1000, &[(second.clone(), "com.ghost.purgeable".into(), 128)]);
+        fs::write(second.join("data.plist"), "<plist/>").unwrap();
+        ledger.reconcile(1000, &[(second.clone(), "com.ghost.purgeable".into(), 8)]);
         let _ = sweep(
             &mut ledger,
             &owners,

@@ -1,6 +1,6 @@
 # The Garbage Collector (`tgc`) — macOS Edition
 
-**Version:** `y2026.1 SV v0.00.1-alpha` · **PROGRAM-ID:** `TGC-MAC`
+**Version:** `y2026.1 SV v0.00.2-alpha` · **PROGRAM-ID:** `TGC-MAC`
 
 `tgc` treats the macOS filesystem like Rust's memory model, built with **COBOL division discipline**, a native **JCL-style Rust** batch job engine, **blast-radius circuit breakers**, and **reversible trash staging**.
 
@@ -14,9 +14,10 @@
   - **Max Sweep Cap (`step_4100_check_sweep_cap`, `RC = 12`):** Refuses to sweep more than **15 items** or **2 GiB** in one run without `--force`, and feeds live reclaimable bytes into `SYSPRINT`.
   - **Open-Handle Guard (`lsof`):** Skips paths with active file handles (`RC = 04`).
   - **Canonical Path Lock (`step_4200_canonical_path_lock`, `RC = 12`):** Rejects symlinks before canonicalization, blocks `tgc`'s own state dir, and asserts strict containment inside `$HOME/Library/` (and `~/.tgc_trash/` for purge).
-- **Reversible Two-Tier Deletion:**
-  - `tgc sweep --execute` moves expired items into `~/.tgc_trash/<timestamp>/` with a `manifest.dat`.
-  - `tgc restore <path-or-id>` moves an item back to its original path and automatically marks it `[P]` (Protected).
+- **Archive-Before-Purge & Ledger `REORG`:**
+  - `STEP3900 (TGC-REORG)` compacts `ledger.dat` before every sweep (dropping ghost entries that no longer exist on disk and deduplicating paths while preserving the earliest `orphaned_epoch`).
+  - `tgc sweep --execute` compacts each expired item into `~/.tgc_trash/<timestamp>/<timestamp>_<name>.tar.gz` via native macOS `/usr/bin/tar` (zero extra crates, typically 60%–85% space reduction) with a `manifest.dat`, deleting the original only after archiving succeeds.
+  - `tgc restore <path-or-id>` extracts the `.tar.gz` archive back to its exact original path and automatically marks it `[P]` (Protected).
   - `tgc purge --execute` permanently deletes trash batches older than **7 days** (or immediately with `--force`).
 - **COBOL & JCL-Style Rust (`src/jcl.rs`):** Declarative `Job`, `Dd`, `Disp`, `Step`, and `Cond` gates, fixed-width `LedgerRecord` (`ledger.dat`), JCL exit codes (`00` / `04` / `08` / `12`), and tabular `SYSPRINT` summary.
 
