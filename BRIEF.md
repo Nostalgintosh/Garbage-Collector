@@ -10,12 +10,12 @@
 > TGC is available under your choice of MIT or Apache 2.0. Both permit private and commercial use and closed-source distribution, subject to the terms of the chosen license.
 
 # BRIEF — Baseline Rights, Intent, & Explanation File
-**Spec Version:** BRIEF-1.0  
+**Release Version:** [`y2026.2 SV v0.2.0`](https://github.com/Nostalgintosh/Garbage-Collector/tree/v0.2.0)  
 **Project:** The Garbage Collector (tgc)  
 **Copyright:** Copyright (c) 2026 Nostalgintosh  
 **Available License Tracks:** `MIT` | `Apache-2.0`  
 **SPDX Expression:** `MIT OR Apache-2.0`  
-**Governing Legal Text:** See `/licenses/` directory
+**Governing Legal Text:** [License texts at the release commit](https://github.com/Nostalgintosh/Garbage-Collector/tree/89d87928e24e23ac83fa7a4adf023f808717a765/licenses)
 
 ---
 
