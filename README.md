@@ -1,5 +1,7 @@
 # The Garbage Collector (`tgc`) — macOS Edition
 
+[![BRIEF: Multi-Licensed](https://img.shields.io/badge/BRIEF-Multi--Licensed%20%7C%20Choose%20Track-007EC6?style=flat-square)](./BRIEF.md)
+
 **Version:** `y2026.1 SV v0.1.0` · **PROGRAM-ID:** `TGC-MAC`
 
 `tgc` treats the macOS filesystem like Rust's memory model, built with **COBOL division discipline**, a native **JCL-style Rust** batch job engine, **blast-radius circuit breakers**, **zero-crate Google Drive backup gating**, and **reversible `.tar.gz` trash staging**.
@@ -56,6 +58,10 @@ tgc purge --execute
 See [SPEC.md](SPEC.md) for the full technical specification.
 
 ## License
+
+> **SOURCE CODE DISCLOSURE NOTICE:**
+> - **Choose `MIT` or `Apache-2.0`:** You **CAN** use and modify this code **without showing your source code**.
+> - **Choose `GPL-3.0`:** You **MUST show your source code** if you modify, change, and distribute this software.
 
 This project is multi-licensed under **[MIT / Apache-2.0 / GPL-3.0]** (choose the track that fits your use case).
 
