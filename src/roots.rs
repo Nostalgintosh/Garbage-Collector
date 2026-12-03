@@ -2,7 +2,8 @@
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-ROOTS
 //!   VERSION:      y2026.1 SV v0.00.1-alpha
-//!   REMARKS:      MACOS `.app` BUNDLE & `$PATH` ACTIVE OWNER INDEXER.
+//!   REMARKS:      MACOS `.app` BUNDLE (BOUNDED DEPTH-3, D_TYPE PRUNED)
+//!                 & `$PATH` ACTIVE OWNER INDEXER.
 //!
 //! ENVIRONMENT DIVISION.
 //!   INPUT-OUTPUT SECTION.
@@ -10,20 +11,22 @@
 //!       SELECT APP-ROOTS  ASSIGN TO "/Applications", "/System/Applications", "~/Applications".
 //!       SELECT PATH-BINS  ASSIGN TO "$PATH", "/opt/homebrew/bin", "/usr/local/bin".
 //!
-//! DATA DIVISION.
-//!   WORKING-STORAGE SECTION.
-//!     01 WS-OWNER-INDEX.
-//!        05 BUNDLE-IDS        (BTreeSet<String>).
-//!        05 APP-NAMES         (BTreeSet<String>).
-//!        05 VENDOR-NAMESPACES (BTreeSet<String>).
-//!        05 CLI-BINARIES      (BTreeSet<String>).
-//!        05 PARTIAL-ERRORS    (Vec<(PathBuf, String)> — ESCALATES TO RC=08).
+//! DATA DIVISION (WORKING-STORAGE).
+//!   01 WS-SCAN-CONSTANTS.
+//!      05 MIN-ACTIVE-APPS    PIC 9(02) VALUE 10.
+//!      05 MAX-SCAN-DEPTH     PIC 9(01) VALUE 3.
+//!   01 WS-OWNER-INDEX.
+//!      05 BUNDLE-IDS         (BTreeSet<String>).
+//!      05 APP-NAMES          (BTreeSet<String>).
+//!      05 VENDOR-NAMESPACES  (BTreeSet<String>).
+//!      05 CLI-BINARIES       (BTreeSet<String>).
+//!      05 PARTIAL-ERRORS     (Vec<(PathBuf, String)> — ESCALATES TO RC=08).
 //!
 //! PROCEDURE DIVISION.
-//!   1000-BUILD-OWNER-INDEX.
-//!   2000-SCAN-APP-BUNDLES.
-//!   3000-PARSE-INFO-PLIST.
-//!   4000-RESOLVE-OWNER-MATCH.
+//!   step_1100_walk_app_dir()
+//!   step_1110_index_bundle_plist()
+//!   step_1120_scan_path_bins()
+//!   step_1130_resolve_owner_match()
 //! ======================================================================
 
 use std::collections::BTreeSet;
@@ -33,13 +36,11 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Minimum active `.app` bundles required before `tgc` trusts the root index.
-/// Fewer than 10 triggers the Zero-Root Abort circuit breaker (`RC = 12`).
-pub const MIN_ACTIVE_APP_BUNDLES: usize = 10;
-
-/// Maximum directory depth when scanning `/Applications` and vendor subfolders
-/// (catches deeply nested suites such as `/Applications/Autodesk/maya2027/Maya.app`).
-const MAX_APP_SCAN_DEPTH: usize = 3;
+// WORKING-STORAGE CONSTANTS
+/// Minimum active `.app` bundles required before `tgc` trusts the root index (`RC = 12` if fewer).
+pub const MIN_ACTIVE_APP_BUNDLES: usize = 10; // PIC 9(02)
+/// Maximum directory depth inside `/Applications` (catches `/Applications/Vendor/Version/App.app`).
+pub const MAX_SCAN_DEPTH: u8 = 3; // PIC 9(01)
 
 /// Index of all active "Owners" on the macOS system:
 /// - Installed `.app` bundles (bundle IDs, app names, display names, executables, vendor namespaces)
@@ -60,11 +61,10 @@ impl OwnerIndex {
         self.app_bundle_count + self.cli_binary_count
     }
 
-    /// 1000-BUILD-OWNER-INDEX
     pub fn build(home: &Path) -> Self {
         let mut index = Self::default();
 
-        // 1. Index .app bundles from standard macOS application roots
+        // 1. Bounded depth-3 recursive walk of macOS application roots (pruned at .app boundaries)
         let app_roots = [
             PathBuf::from("/Applications"),
             PathBuf::from("/System/Applications"),
@@ -73,7 +73,7 @@ impl OwnerIndex {
         ];
 
         for root in &app_roots {
-            index.scan_app_dir(root, 0);
+            index.step_1100_walk_app_dir(root, 0);
         }
 
         // 2. Index CLI binaries from $PATH + standard macOS bin directories
@@ -91,7 +91,7 @@ impl OwnerIndex {
         bin_dirs.insert(home.join(".local").join("bin"));
 
         for dir in &bin_dirs {
-            index.scan_bin_dir(dir);
+            index.step_1120_scan_path_bins(dir);
         }
 
         // 3. Index Homebrew Caskroom names if present
@@ -102,7 +102,9 @@ impl OwnerIndex {
             if let Ok(entries) = fs::read_dir(cask_dir) {
                 for entry in entries.flatten() {
                     if let Some(name) = entry.file_name().to_str() {
-                        index.insert_name(name);
+                        if !name.starts_with('.') {
+                            index.insert_name(name);
+                        }
                     }
                 }
             }
@@ -111,11 +113,16 @@ impl OwnerIndex {
         index
     }
 
-    /// 2000-SCAN-APP-BUNDLES (Recursive depth 3 for nested vendor suites)
-    fn scan_app_dir(&mut self, dir: &Path, depth: usize) {
-        if depth > MAX_APP_SCAN_DEPTH {
+    /// PROCEDURE DIVISION: `step_1100_walk_app_dir()`
+    /// Bounded depth-3 recursive `.app` scanner:
+    /// 1. Uses `entry.file_type()` (`d_type`) to avoid extra `stat()` syscalls on APFS.
+    /// 2. Immediately skips symlinks, non-directories, and hidden dotfiles.
+    /// 3. Strictly prunes at `.app` boundaries (never descends into `.app` internals).
+    pub fn step_1100_walk_app_dir(&mut self, dir: &Path, depth: u8) {
+        if depth > MAX_SCAN_DEPTH {
             return;
         }
+
         let entries = match fs::read_dir(dir) {
             Ok(e) => e,
             Err(err) => {
@@ -128,56 +135,62 @@ impl OwnerIndex {
         };
 
         for entry in entries.flatten() {
-            let path = entry.path();
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            if !meta.is_dir() {
+            // Read d_type directly via file_type() to avoid extra stat() syscalls on APFS.
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() || !ft.is_dir() {
                 continue;
             }
 
-            let is_app = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("app"))
-                .unwrap_or(false);
+            let name_os = entry.file_name();
+            let name = name_os.to_string_lossy();
 
-            if is_app {
-                self.index_app_bundle(&path);
-                // If nested inside a vendor subfolder (e.g., /Applications/Autodesk/maya2027/Maya.app),
-                // index the intermediate vendor folder names as active owners too.
+            // Skip hidden folders (dotfiles)
+            if name.starts_with('.') {
+                continue;
+            }
+
+            let path = entry.path();
+
+            // PRUNE POINT: Found an `.app` bundle — index it and DO NOT recurse inside.
+            if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".app") {
+                let app_stem = &name[..name.len() - 4];
+                self.insert_name(app_stem);
+                self.step_1110_index_bundle_plist(&path);
+
+                // If nested (depth > 0), index the parent folder name as a vendor owner
                 if depth > 0 {
                     if let Some(parent_name) = dir.file_name().and_then(|n| n.to_str()) {
-                        if !parent_name.eq_ignore_ascii_case("Utilities")
-                            && !parent_name.eq_ignore_ascii_case("Applications")
-                            && !parent_name.eq_ignore_ascii_case("CoreServices")
+                        let parent_lower = parent_name.to_ascii_lowercase();
+                        if parent_lower != "applications"
+                            && parent_lower != "utilities"
+                            && parent_lower != "coreservices"
                         {
                             self.insert_vendor(parent_name);
                         }
                     }
                 }
-            } else if depth < MAX_APP_SCAN_DEPTH {
+                continue;
+            }
+
+            // Recurse into vendor subfolders up to MAX_SCAN_DEPTH
+            if depth < MAX_SCAN_DEPTH {
                 let before_count = self.app_bundle_count;
-                self.scan_app_dir(&path, depth + 1);
-                // If this subfolder contained any nested .app bundles, record the subfolder's vendor name.
+                self.step_1100_walk_app_dir(&path, depth + 1);
+                // If this intermediate vendor folder contained nested .app bundles
+                // (e.g., /Applications/Autodesk/maya2027/Maya.app), index "autodesk".
                 if self.app_bundle_count > before_count {
-                    if let Some(folder_name) = path.file_name().and_then(|n| n.to_str()) {
-                        if !folder_name.eq_ignore_ascii_case("Utilities") {
-                            self.insert_vendor(folder_name);
-                        }
+                    let folder_lower = name.to_ascii_lowercase();
+                    if folder_lower != "utilities" && folder_lower != "coreservices" {
+                        self.insert_vendor(&name);
                     }
                 }
             }
         }
     }
 
-    fn index_app_bundle(&mut self, app_path: &Path) {
+    /// PROCEDURE DIVISION: `step_1110_index_bundle_plist()`
+    fn step_1110_index_bundle_plist(&mut self, app_path: &Path) {
         self.app_bundle_count += 1;
-
-        if let Some(stem) = app_path.file_stem().and_then(|s| s.to_str()) {
-            self.insert_name(stem);
-        }
 
         let plist_path = app_path.join("Contents").join("Info.plist");
         if !plist_path.exists() {
@@ -205,7 +218,8 @@ impl OwnerIndex {
         }
     }
 
-    fn scan_bin_dir(&mut self, dir: &Path) {
+    /// PROCEDURE DIVISION: `step_1120_scan_path_bins()`
+    fn step_1120_scan_path_bins(&mut self, dir: &Path) {
         let entries = match fs::read_dir(dir) {
             Ok(e) => e,
             Err(err) => {
@@ -220,6 +234,9 @@ impl OwnerIndex {
         for entry in entries.flatten() {
             let name = entry.file_name();
             if let Some(s) = name.to_str() {
+                if s.starts_with('.') {
+                    continue;
+                }
                 let lower = s.to_ascii_lowercase();
                 if self.cli_binaries.insert(lower) {
                     self.cli_binary_count += 1;
@@ -239,14 +256,17 @@ impl OwnerIndex {
         }
         self.bundle_ids.insert(lower.clone());
 
+        // Split reverse-DNS bundle ID (e.g., `com.autodesk.maya`) to index vendor & product
         let parts: Vec<&str> = lower.split('.').filter(|p| !p.is_empty()).collect();
-        if parts.len() >= 3 {
+        if parts.len() >= 2 {
             let vendor = parts[1];
-            if vendor.len() >= 3 && !is_generic_tld_or_token(vendor) {
+            if vendor.len() > 2 && vendor != "apple" && !is_generic_tld_or_token(vendor) {
                 self.insert_vendor(vendor);
             }
+        }
+        if parts.len() >= 3 {
             let product = parts[2];
-            if product.len() >= 3 && !is_generic_tld_or_token(product) {
+            if product.len() > 2 && !is_generic_tld_or_token(product) {
                 self.app_names.insert(product.to_string());
                 self.app_names.insert(normalize_token(product));
             }
@@ -259,11 +279,11 @@ impl OwnerIndex {
             return;
         }
         let lower = trimmed.to_ascii_lowercase();
-        if lower.len() >= 3 && !is_generic_tld_or_token(&lower) {
+        if lower.len() > 2 && lower != "apple" && !is_generic_tld_or_token(&lower) {
             self.vendor_namespaces.insert(lower);
         }
         let compact = normalize_token(trimmed);
-        if compact.len() >= 3 && !is_generic_tld_or_token(&compact) {
+        if compact.len() > 2 && compact != "apple" && !is_generic_tld_or_token(&compact) {
             self.vendor_namespaces.insert(compact);
         }
     }
@@ -281,7 +301,7 @@ impl OwnerIndex {
         }
     }
 
-    /// 4000-RESOLVE-OWNER-MATCH
+    /// PROCEDURE DIVISION: `step_1130_resolve_owner_match()`
     pub fn has_owner(&self, entry_name: &str) -> bool {
         let cleaned = strip_known_suffixes(entry_name);
         let lower = cleaned.to_ascii_lowercase();
@@ -344,7 +364,6 @@ struct PlistMeta {
     executable: Option<String>,
 }
 
-/// 3000-PARSE-INFO-PLIST
 fn parse_info_plist(path: &Path) -> Result<PlistMeta, String> {
     let raw = fs::read(path).map_err(|e| format!("unreadable Info.plist: {e}"))?;
     let xml = if raw.starts_with(b"bplist00") {
@@ -503,9 +522,11 @@ mod tests {
     }
 
     #[test]
-    fn scans_nested_vendor_suites_up_to_depth_3() {
-        let base = std::env::temp_dir().join(format!("tgc_nested_app_{}", std::process::id()));
+    fn scans_nested_vendor_suites_and_prunes_at_app_and_dotfiles() {
+        let base = std::env::temp_dir().join(format!("tgc_nested_prune_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
+
+        // Depth 2 nested suite: Autodesk/maya2027/Maya.app
         let nested_app = base.join("Autodesk/maya2027/Maya.app/Contents");
         fs::create_dir_all(&nested_app).unwrap();
         fs::write(
@@ -514,13 +535,28 @@ mod tests {
         )
         .unwrap();
 
-        let mut idx = OwnerIndex::default();
-        idx.scan_app_dir(&base, 0);
+        // Embedded helper inside Maya.app MUST be pruned (never counted as a separate app)
+        let inner_helper = base.join("Autodesk/maya2027/Maya.app/Contents/Helpers/InnerHelper.app");
+        fs::create_dir_all(&inner_helper).unwrap();
 
-        assert_eq!(idx.app_bundle_count, 1);
+        // Hidden folder MUST be skipped
+        let hidden_app = base.join(".HiddenVendor/Hidden.app");
+        fs::create_dir_all(&hidden_app).unwrap();
+
+        // Depth 4 (beyond MAX_SCAN_DEPTH=3) MUST be ignored
+        let too_deep = base.join("A/B/C/D/TooDeep.app");
+        fs::create_dir_all(&too_deep).unwrap();
+
+        let mut idx = OwnerIndex::default();
+        idx.step_1100_walk_app_dir(&base, 0);
+
+        assert_eq!(idx.app_bundle_count, 1, "must prune inside .app, skip dotfiles, and cap depth 3");
         assert!(idx.has_owner("com.autodesk.Maya"));
         assert!(idx.has_owner("Autodesk"));
         assert!(idx.has_owner("Maya"));
+        assert!(!idx.has_owner("InnerHelper"));
+        assert!(!idx.has_owner("Hidden"));
+        assert!(!idx.has_owner("TooDeep"));
 
         let _ = fs::remove_dir_all(&base);
     }
