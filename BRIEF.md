@@ -106,3 +106,7 @@ Reviewed by / date:     ____________________________
 
 - The cache preview and test use original Rust code and the standard library. The patch adds no external Rust crates or bundled tools.
 - Native CI uses GitHub's MIT-licensed checkout action pinned to a source revision. It runs during testing and is separate from the TGC binary. [Checkout license](https://github.com/actions/checkout/blob/11d5960a326750d5838078e36cf38b85af677262/LICENSE)
+
+### Unreleased design discussion notes
+
+- The [design discussion](docs/design-discussion.md) is an original summary of TGC's behavior, validation, platform scope, and release conventions. The documentation update adds no external code, assets, dependencies, or tools.
