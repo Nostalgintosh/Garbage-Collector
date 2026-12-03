@@ -150,6 +150,11 @@ pub fn is_safelisted(entry_name: &str) -> bool {
         || stripped.starts_with("systemgroup.com.apple.")
         || stripped.contains(".com.apple.")
         || stripped.starts_with("com.apple")
+        // Apple services whose ~/Library state carries no `com.apple` prefix
+        || stripped.starts_with("group.is.workflow.") // Shortcuts (legacy Workflow IDs)
+        || stripped.starts_with("group.tvappservices.") // TV app
+        || stripped.starts_with("org.cups.") // macOS printing (CUPS)
+        || stripped.starts_with("aaprofilepicture_") // Apple Account profile picture
     {
         return true;
     }
@@ -214,6 +219,26 @@ pub fn is_safelisted(entry_name: &str) -> bool {
             | "ubiquity"
             | "weather"
             | "windowserver"
+            // Apple system caches/logs without a `com.apple` prefix (v0.1.0 audit)
+            | "amsdatamigratortool"
+            | "animoji"
+            | "arfilecache"
+            | "avatar cache index"
+            | "baseband"
+            | "databases"
+            | "diagnosticreportsfornewhardware"
+            | "discrecording.log"
+            | "embeddedbinaryvalidationutility"
+            | "energykit"
+            | "lsmimagecache"
+            | "photossearch.aapbz"
+            | "photosupgrade.aapbz"
+            | "privacypreservingmeasurement"
+            | "sharedimagecache"
+            | "temporaryitems"
+            | "tokenbucketratelimiter"
+            | "trickplay"
+            | "tvapp_bag"
             | "cargo"
             | "rustup"
             | "pip"
@@ -290,6 +315,26 @@ mod tests {
         assert!(is_safelisted("tgc"));
         assert!(is_safelisted("CrashReporter"));
         assert!(is_safelisted("Homebrew"));
+        // Apple items without a `com.apple` prefix
+        for name in [
+            "PhotosSearch.aapbz",
+            "LSMImageCache",
+            "EnergyKit",
+            "TemporaryItems",
+            "org.cups.PrintingPrefs.plist",
+            "group.is.workflow.my.app",
+            "group.tvappservices.container",
+            "tvapp_bag",
+            "AAProfilePicture_518AD20B-8B48-4470-A219-F337A9DF07CC.png",
+            "Avatar Cache Index.plist",
+            "TokenBucketRateLimiter.plist",
+            "embeddedBinaryValidationUtility.plist",
+        ] {
+            assert!(is_safelisted(name), "{name} must be safelisted");
+        }
+        // Third-party look-alikes stay unsafelisted
+        assert!(!is_safelisted("ADPWebView"));
+        assert!(!is_safelisted("PHTPhenotype"));
         assert!(!is_safelisted("com.deleted.vaporware"));
         assert!(!is_safelisted("Vaporware"));
     }
