@@ -28,6 +28,9 @@ pub struct Cli {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
+    CachePreview {
+        application: String,
+    },
     Check {
         write_ledger: bool,
         verbose: bool,
@@ -136,6 +139,18 @@ pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
     let command = match sub {
         "-h" | "--help" | "help" => Command::Help,
         "-V" | "--version" | "version" => Command::Version,
+        "cache-preview" => match rest {
+            [option] if option == "--help" || option == "-h" => Command::Help,
+            [application] if !application.starts_with('-') => Command::CachePreview {
+                application: application.clone(),
+            },
+            _ => {
+                return Err(CliError::new(
+                    "`cache-preview` requires one application directory name",
+                    Some("usage: tgc cache-preview <application-directory>".to_string()),
+                ))
+            }
+        },
         "check" => parse_check(rest)?,
         "status" => parse_status(rest)?,
         "sweep" => parse_sweep(rest)?,
@@ -146,7 +161,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
             return Err(CliError::new(
                 format!("unknown subcommand `{other}`"),
                 Some(
-                    "available subcommands: check, status, sweep, protect, restore, purge, help"
+                    "available subcommands: cache-preview, check, status, sweep, protect, restore, purge, help"
                         .to_string(),
                 ),
             ));
@@ -382,13 +397,16 @@ fn parse_purge(args: &[String]) -> Result<Command, CliError> {
 pub fn usage_text() -> String {
     format!(
         "\
-The Garbage Collector (tgc) {VERSION} — macOS Edition
-PROGRAM-ID: TGC-MAC | Rust ownership + 30-day drop TTL + reversible trash + JCL RC codes.
+The Garbage Collector (tgc) {VERSION}
+Rust ownership + 30-day drop TTL + reversible trash + JCL RC codes.
 
 USAGE:
     tgc [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
+    cache-preview <APP>    Show logical bytes for a named user cache (macOS, Linux, Windows)
+
+MACOS SUBCOMMANDS:
     check      Index installed owners and scan ~/Library; --execute updates ledger.dat (never deletes)
     status     Inspect quarantined references (Q), protected rules (P), and TTL timers
     sweep      Move expired references to ~/.tgc_trash/<ts>/ (defaults to --dry-run)

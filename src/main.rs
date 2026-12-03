@@ -37,6 +37,7 @@
 //! ======================================================================
 
 mod backup;
+mod cache_preview;
 mod cli;
 mod diag;
 mod guard;
@@ -122,8 +123,28 @@ fn main() -> ExitCode {
             ExitCode::from(RC_OK)
         }
         Command::Version => {
-            println!("tgc {VERSION} (PROGRAM-ID: TGC-MAC)");
+            let program_id = match env::consts::OS {
+                "macos" => "TGC-MAC",
+                "linux" => "TGC-LINUX",
+                "windows" => "TGC-WIN",
+                _ => "TGC",
+            };
+            println!("tgc {VERSION} (PROGRAM-ID: {program_id})");
             ExitCode::from(RC_OK)
+        }
+        Command::CachePreview { application } => cache_preview::report(&application, &printer),
+        _ if !cfg!(target_os = "macos") => {
+            printer.emit(
+                &Diagnostic::error("this command requires the macOS cleanup backend")
+                    .help("use `tgc cache-preview <application-directory>` for a read-only report"),
+            );
+            step_9000_emit_sysprint(
+                &printer,
+                &SysprintSummary {
+                    final_rc: RC_SEVERE_ERR,
+                    ..SysprintSummary::default()
+                },
+            )
         }
         cmd => {
             let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
@@ -168,7 +189,7 @@ fn main() -> ExitCode {
                     force,
                     verbose,
                 } => submit_purge_job(&mut state, execute, force, verbose, &printer),
-                Command::Help | Command::Version => unreachable!(),
+                Command::CachePreview { .. } | Command::Help | Command::Version => unreachable!(),
             }
         }
     }

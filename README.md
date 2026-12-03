@@ -23,6 +23,16 @@
   - `tgc purge --execute` permanently deletes trash archives older than **7 days** (or immediately with `--force`).
 - **COBOL & JCL-Style Rust (`src/jcl.rs`):** Declarative `Job`, `Dd`, `Disp`, `Step`, and `Cond` gates, fixed-width `LedgerRecord` (`ledger.dat`), JCL exit codes (`00` / `04` / `08` / `12`), and tabular `SYSPRINT` summary.
 
+## Platform support
+
+The macOS build supports the full quarantine, sweep, and restore workflow. On Linux and Windows the build supports read-only cache measurements. Cleanup commands are blocked until those platforms have their own ownership and recovery checks.
+
+```text
+tgc cache-preview <application-directory>
+```
+
+Pass a single directory name. On macOS, TGC looks under `~/Library/Caches`. On Linux it uses an absolute `XDG_CACHE_HOME`, falling back to `~/.cache`. On Windows it measures the `Cache` subdirectory under `%LOCALAPPDATA%/<application-directory>`. The command shows logical file bytes and leaves the ledger untouched. It skips symlinks, Windows reparse points, and nested Unix filesystems.
+
 ## Build
 
 ```bash

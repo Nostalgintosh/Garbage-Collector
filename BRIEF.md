@@ -101,3 +101,8 @@ Reviewed by / date:     ____________________________
 - The skip-reporting behavior was informed by an MIT-licensed project. The implementation uses TGC's existing Rust diagnostics and imports no upstream source. [Sweep](https://github.com/Alyetama/Sweep)
 - AppCleaner, Mole, and Pearcleaner were feature comparisons. No code or assets from those projects entered the patch. [AppCleaner](https://github.com/popyapp/app_cleaner) · [Mole license](https://github.com/tw93/Mole/blob/main/LICENSE) · [Pearcleaner license](https://github.com/alienator88/Pearcleaner#license)
 - The repository license and Cargo metadata agree on both tracks. The license summary was checked against the published texts. [MIT](https://opensource.org/license/mit) · [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0)
+
+### Unreleased cross-platform cache preview
+
+- The cache preview and test use original Rust code and the standard library. The patch adds no external Rust crates or bundled tools.
+- Native CI uses GitHub's MIT-licensed checkout action pinned to a source revision. It runs during testing and is separate from the TGC binary. [Checkout license](https://github.com/actions/checkout/blob/11d5960a326750d5838078e36cf38b85af677262/LICENSE)

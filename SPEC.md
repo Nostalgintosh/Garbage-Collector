@@ -2,6 +2,8 @@
 
 **Version:** `y2026.1 SV v0.1.0`
 
+The macOS backend implements the cleanup workflow described below. Linux and Windows builds expose `cache-preview` for explicit user-cache measurements. The preview does not infer ownership, write a ledger, or delete files.
+
 ## 1. Philosophy & Design ("Acts Like Rust")
 **The Garbage Collector (`tgc`)** treats the macOS filesystem like Rust's memory model:
 * **Ownership:** Every installed `.app` bundle or CLI binary is an **Owner**. Its files in `~/Library/` are **Owned Metadata**.

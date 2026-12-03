@@ -208,7 +208,7 @@ fn append_restore_audit(audit_file: &Path, size_bytes: u64, orig_path: &Path, ar
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use crate::sweeper::step_4300_compact_and_drop;

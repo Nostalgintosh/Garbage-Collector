@@ -630,7 +630,7 @@ fn log_audit(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use crate::guard::{MAX_SWEEP_ITEMS, RC_SEVERE};

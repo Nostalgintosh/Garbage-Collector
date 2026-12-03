@@ -173,6 +173,7 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -201,6 +202,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn canonical_path_lock_blocks_symlinks_escapes_and_self_state() {
         let base = std::env::temp_dir().join(format!("tgc_guard_lock_{}", std::process::id()));
