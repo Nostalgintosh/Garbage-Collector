@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-DIAG
-//!   VERSION:      y2026.1 SV v0.00.1 (0.1.0)
+//!   VERSION:      y2026.1 SV v0.00.1-alpha
 //!   REMARKS:      RUSTC-STYLE DIAGNOSTICS & `SYSPRINT` BATCH SUMMARY TABLE.
 //!
 //! DATA DIVISION.
@@ -166,20 +166,20 @@ impl Printer {
     pub fn render_sysprint(&self, s: &SysprintSummary) -> String {
         let rc_text = format!("{:02}", s.final_rc);
         let rc_display = match s.final_rc {
-            0 => self.green_bold(&format!("{rc_text:>20}")),
-            4 => self.yellow_bold(&format!("{rc_text:>20}")),
-            _ => self.red_bold(&format!("{rc_text:>20}")),
+            0 => self.green_bold(&format!("{rc_text:>26}")),
+            4 => self.yellow_bold(&format!("{rc_text:>26}")),
+            _ => self.red_bold(&format!("{rc_text:>26}")),
         };
 
-        let border = "+------------------------------------------+----------------------+";
+        let border = "+------------------------------------------+----------------------------+";
         format!(
             "\n{border}\n\
-             | {:<40} | {:>20} |\n\
+             | {:<40} | {:>26} |\n\
              {border}\n\
-             | {:<40} | {:>20} |\n\
-             | {:<40} | {:>20} |\n\
-             | {:<40} | {:>20} |\n\
-             | {:<40} | {:>20} |\n\
+             | {:<40} | {:>26} |\n\
+             | {:<40} | {:>26} |\n\
+             | {:<40} | {:>26} |\n\
+             | {:<40} | {:>26} |\n\
              | {:<40} | {rc_display} |\n\
              {border}\n",
             "SYSPRINT - TGC-MAC JOB SUMMARY",

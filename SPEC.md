@@ -1,19 +1,19 @@
 # Technical Specification: The Garbage Collector (`tgc`) — macOS Edition
 
-**Version:** `y2026.1 SV v0.00.1` (`0.1.0`)
+**Version:** `y2026.1 SV v0.00.1-alpha`
 
 ## 1. Philosophy & Design ("Acts Like Rust")
 **The Garbage Collector (`tgc`)** treats the macOS filesystem like Rust's memory model:
 * **Ownership:** Every installed `.app` bundle or CLI binary is an **Owner**. Its files in `~/Library/` are **Owned Metadata**.
 * **Dangling References:** When an `.app` is dragged to the Trash, its `~/Library/` folders become **dangling references** (zero active owners).
-* **Drop Delay (30-Hour TTL):** Instead of immediate deletion, dangling references enter a **30-hour quarantine** (`108_000` seconds) before `tgc` drops them from disk.
-* **Rust-Style Ergonomics:** Subcommands mirror `cargo` (`tgc check`, `tgc status`, `tgc sweep`, `tgc protect`), and terminal output mimics `rustc` diagnostics (`warning`, `note`, `help`).
+* **Drop Delay (30-Hour TTL):** Instead of immediate deletion, dangling references enter a **30-hour quarantine** (`108_000` seconds) before `tgc` moves them to reversible trash (`~/.tgc_trash/`).
+* **Rust-Style Ergonomics:** Subcommands mirror `cargo` (`tgc check`, `tgc status`, `tgc sweep`, `tgc protect`, `tgc restore`, `tgc purge`), and terminal output mimics `rustc` diagnostics (`warning`, `note`, `help`).
 
 ### Hard Constraints
-* **Size Ceiling:** Strictly under **2.88 MB** (2 × 1.44 MB 3.5" HD floppy disks). Target stripped release binary: **200 KB – 400 KB**.
+* **Size Ceiling:** Strictly under **2.88 MB** (2 × 1.44 MB 3.5" HD floppy disks). Target stripped release binary: **200 KB – 450 KB**.
 * **Zero External Crates:** Pure Rust standard library (`std`) only. No `clap`, no `serde`, no `rusqlite`, no `plist` crates.
 * **Target Triple:** `aarch64-apple-darwin` (Apple Silicon) and `x86_64-apple-darwin` (Intel).
-* **Safe by Default:** All mutating commands run in `--dry-run` mode unless `--execute` is explicitly passed.
+* **Safe by Default:** All mutating sweep/purge commands run in `--dry-run` mode unless `--execute` is explicitly passed.
 
 ---
 
@@ -22,20 +22,17 @@
 tgc/
 ├── Cargo.toml
 ├── SPEC.md
-├── jcl/
-│   ├── TGCCHECK.jcl
-│   ├── TGCPROT.jcl
-│   └── TGCSWEEP.jcl
 ├── launchd/
 │   └── com.local.tgc.plist
 └── src/
-    ├── main.rs        # Entry point & numbered COBOL/JCL step dispatcher
+    ├── main.rs        # Entry point, JCL-style Rust job decks & numbered steps
     ├── cli.rs         # Zero-dependency std::env::args parser
     ├── diag.rs        # rustc-style diagnostics & SYSPRINT summary table
+    ├── jcl.rs         # JCL-style Rust batch engine (Job, Dd, Disp, Step, Cond)
     ├── ledger.rs      # Fixed-width ledger.dat, ignore.dat & 30-hour TTL math
-    ├── roots.rs       # macOS .app bundle & $PATH owner indexer
-    ├── scanner.rs     # ~/Library walker & safelist filter
-    └── sweeper.rs     # Atomic staging/deletion & audit logging
+    ├── roots.rs       # Depth-3 macOS .app bundle, vendor & $PATH owner indexer
+    ├── scanner.rs     # ~/Library walker & immutable system safelist filter
+    └── sweeper.rs     # Reversible ~/.tgc_trash staging, restore, 7-day purge & lsof lock
 ```
 
 ---
@@ -44,47 +41,45 @@ tgc/
 
 | Command | Behavior |
 | :--- | :--- |
-| `tgc check [--verbose]` | Indexes active owners (`.app` bundles + `$PATH` binaries), scans `~/Library/`, reconciles `ledger.dat` (adding new dangling references with a 30-hour TTL and resurrecting any that regained an owner), and prints `rustc`-style diagnostics + `SYSPRINT`. Read-only with respect to target files. |
-| `tgc status [--verbose]` | Displays the current quarantine ledger: active quarantined entries, remaining TTL, expired items ready to drop, protected (`'static`) rules, `ignore.dat` rules, and total reclaimable bytes. |
-| `tgc sweep [--execute] [--force] [--verbose]` | Drops quarantined entries whose 30-hour TTL (`108_000` s) has elapsed. Defaults to `--dry-run` unless `--execute` is explicitly passed. `--force` bypasses the 30-hour wait while still enforcing the safelist and protected list. |
-| `tgc protect <target> [--remove] [--list]` | Pins a path, bundle ID, or app name with `'static` lifetime so `tgc` never quarantines or drops it. |
-
-Global flags: `-h`/`--help`, `-V`/`--version`, `--no-color`, `--ledger <path>`.
+| `tgc check [--execute \| --dry-run] [--verbose]` | Submits `TGCCHECK`: indexes active owners (depth 3), scans `~/Library/`, reconciles `ledger.dat` (never deleting targets), and emits `rustc`-style diagnostics + `SYSPRINT`. |
+| `tgc status [--verbose]` | Submits `TGCSTAT`: displays `[P]` protected entries, `[Q]` quarantined entries with remaining 30-hour TTL, and reclaimable space. |
+| `tgc sweep [--execute] [--force] [--verbose]` | Submits `TGCSWEEP`: moves expired entries into reversible `~/.tgc_trash/<timestamp>/` + `manifest.dat`. Defaults to `--dry-run`. Enforces `lsof` open-handle checks, Canonical Path Lock, and Max Sweep Cap (15 items / 2 GiB) unless `--force`. |
+| `tgc restore <path-or-id>` | Submits `TGCREST`: moves a trashed item back to its exact original location from `~/.tgc_trash/` and marks it `P` (Protected) in `ledger.dat`. |
+| `tgc purge [--execute] [--force] [--verbose]` | Submits `TGCPURGE`: permanently deletes `~/.tgc_trash/` batches older than 7 days (`604_800` s). Defaults to `--dry-run`. |
+| `tgc protect <target> [--remove] [--list]` | Submits `TGCPROT`: pins a path, bundle ID, or app name with `'static` (`P`) lifetime. |
 
 ---
 
-## 4. Safety Guarantees
-1. **Built-in Safelist:** All `com.apple.*`, Apple system directories, `tgc` state, keychains, fonts, and core macOS subsystems are unconditionally excluded.
-2. **Boundary Enforcement:** `sweeper.rs` verifies every target is strictly a direct child of a scanned `~/Library/<category>/` directory (never `~/Library` itself, never a category root, never following symlinks outside).
-3. **Atomic Staging & Ledger Writes:** Ledger updates write to `ledger.dat.tmp`, call `sync_all()`, and atomically `rename()` over `ledger.dat`. On `--execute`, sweep targets are atomically staged via `rename()` into `~/Library/Application Support/tgc/staging/<epoch>/` before recursive removal.
+## 4. Safety Guardrails & Circuit Breakers
+1. **Depth-3 Nested App & Vendor Indexing:** Recursively scans `/Applications` up to depth 3 (catching suites like `/Applications/Autodesk/maya2027/Maya.app`) and indexes vendor names from both `CFBundleIdentifier` and vendor parent directories.
+2. **Open File Handle Check (`lsof`):** Before staging a target, `sweeper.rs` checks `/usr/sbin/lsof` for active file handles. In-use folders are skipped (`IN_USE`) with `RC = 04`.
+3. **Immutable Safelist:** `com.apple.*`, `group.com.apple.*`, `CloudDocs`, `MobileSync`, `LaunchServices`, and `Application Support/tgc` are unconditionally protected.
+4. **Zero-Root Abort (`RC = 12`):** `step_1000_index_roots()` aborts the batch job if fewer than **10** active `.app` bundles are indexed.
+5. **Max Sweep Cap (`RC = 12`):** `step_4000_sweep_expired()` refuses to execute if a run exceeds **15 items** or **2 GiB** without explicit `--force`.
+6. **Canonical Path Lock:** Resolves `std::fs::canonicalize()` and rejects symlinks before any move or `remove_dir_all`, asserting strict containment inside `$HOME/Library/` (for sweeps) or `~/.tgc_trash/` (for purges).
+7. **Reversible Two-Tier Deletion:** `tgc sweep --execute` stages to `~/.tgc_trash/<timestamp>/` with `manifest.dat`; permanent deletion only happens via `tgc purge --execute` after 7 days (or `--force`).
 
 ---
 
 ## 10. COBOL/JCL Coding Style & Batch Conventions (in Rust)
 
 ### Program Structure (COBOL Divisions)
-`src/main.rs` and core modules are organized using explicit COBOL division headers and numbered procedural paragraphs:
-* **IDENTIFICATION DIVISION:** Module-level doc header (`//! PROGRAM-ID: TGC-MAC`, `//! VERSION: y2026.1 SV v0.00.1 (0.1.0)`).
-* **ENVIRONMENT DIVISION:** File descriptors (`FD`) in `FileDescriptors` mapping logical names (`LEDGER-FILE`, `AUDIT-FILE`, `IGNORE-FILE`) to macOS paths (with `TGC_DD_LEDGER`, `TGC_DD_AUDIT`, `TGC_DD_IGNORE` overrides).
-* **DATA DIVISION (`WORKING-STORAGE`):** Fixed-width record struct (`LedgerRecord`) with explicit `PIC` clauses (`status: u8 // PIC X(01)`, `orphaned_epoch: u64 // PIC 9(10)`, `last_seen_epoch: u64 // PIC 9(10)`, `size_bytes: u64 // PIC 9(15)`, `identifier: String // PIC X(64)`, `path: PathBuf // PIC X(256)`).
-* **PROCEDURE DIVISION:** Sequential, numbered step functions:
+`src/main.rs` and core modules follow explicit COBOL division headers and numbered procedural paragraphs:
+* **IDENTIFICATION DIVISION:** Module-level doc header (`//! PROGRAM-ID: TGC-MAC`, `//! VERSION: y2026.1 SV v0.00.1-alpha`).
+* **ENVIRONMENT DIVISION:** `FileDescriptors` mapping `LEDGER-FILE` (`ledger.dat`), `AUDIT-FILE` (`audit.log`), `IGNORE-FILE` (`ignore.dat`), and `TRASH-DIR` (`~/.tgc_trash`).
+* **DATA DIVISION (`WORKING-STORAGE`):** Fixed-width `LedgerRecord` with `PIC` clauses (`status: u8 // PIC X(01)`, `orphaned_epoch: u64 // PIC 9(10)`, `last_seen_epoch: u64 // PIC 9(10)`, `size_bytes: u64 // PIC 9(15)`, `identifier: String // PIC X(64)`, `path: PathBuf // PIC X(256)`).
+* **PROCEDURE DIVISION:** Sequential numbered paragraphs orchestrated via `src/jcl.rs` (`Job`, `Dd`, `Disp`, `Step`, `Cond`):
   * `step_1000_index_roots()`
   * `step_2000_scan_library()`
   * `step_3000_update_ledger()`
   * `step_4000_sweep_expired()`
   * `step_9000_emit_sysprint()`
 
-### Batch Execution & Mainframe Return Codes (JCL Style)
-Each `tgc` invocation exits with standardized JCL return codes (`std::process::ExitCode`):
+### JCL Return Codes (`std::process::ExitCode`)
 * **`RC = 00`** — Clean run; zero dangling references found.
-* **`RC = 04`** — Warning; dangling references detected or quarantined (30-hour timer active).
+* **`RC = 04`** — Warning; dangling references tracked/quarantined or skipped due to open file handles.
 * **`RC = 08`** — Partial error; permission denied on a target path or unreadable `Info.plist`.
-* **`RC = 12`** — Severe error; `ledger.dat` corruption or failed atomic write.
+* **`RC = 12`** — Severe error; circuit breaker tripped (`< 10` apps or sweep cap exceeded), `ledger.dat` corruption, or failed atomic write.
 
 ### `SYSPRINT` Job Summary
-At the end of every run, `tgc` prints a tabular batch summary to `stdout`:
-* `ROOTS INDEXED`
-* `TARGETS SCANNED`
-* `ORPHANS TRACKED`
-* `ITEMS SWEPT`
-* `FINAL CONDITION CODE (RC)`
+Every invocation prints a tabular `SYSPRINT` summary to `stdout`: `ROOTS INDEXED`, `TARGETS SCANNED`, `ORPHANS TRACKED`, `ITEMS SWEPT`, and `FINAL CONDITION CODE (RC)`.

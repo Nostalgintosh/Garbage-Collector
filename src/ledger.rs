@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-LEDGER
-//!   VERSION:      y2026.1 SV v0.00.1 (0.1.0)
+//!   VERSION:      y2026.1 SV v0.00.1-alpha
 //!   REMARKS:      FIXED-WIDTH FLAT-FILE LEDGER (`ledger.dat`),
 //!                 IGNORE LIST (`ignore.dat`), AND 30-HOUR TTL ENGINE.
 //!
@@ -64,6 +64,8 @@ pub struct FileDescriptors {
     pub audit_file: PathBuf,
     /// `FD IGNORE-FILE` -> `~/Library/Application Support/tgc/ignore.dat`
     pub ignore_file: PathBuf,
+    /// `FD TRASH-DIR`   -> `~/.tgc_trash` (reversible staging area before 7-day purge)
+    pub trash_dir: PathBuf,
 }
 
 impl FileDescriptors {
@@ -82,10 +84,15 @@ impl FileDescriptors {
             .map(PathBuf::from)
             .unwrap_or_else(|| base_dir.join("ignore.dat"));
 
+        let trash_dir = std::env::var_os("TGC_DD_TRASH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".tgc_trash"));
+
         Self {
             ledger_file,
             audit_file,
             ignore_file,
+            trash_dir,
         }
     }
 }

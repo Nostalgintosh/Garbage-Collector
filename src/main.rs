@@ -1,11 +1,12 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-MAC
-//!   VERSION:      y2026.1 SV v0.00.1 (0.1.0)
+//!   VERSION:      y2026.1 SV v0.00.1-alpha
 //!   DATE-WRITTEN: 2026-12-02
 //!   REMARKS:      THE GARBAGE COLLECTOR (TGC) — MACOS EDITION.
 //!                 TREATS ~/Library METADATA LIKE RUST OWNERSHIP WITH A
-//!                 30-HOUR DROP DELAY AND JCL BATCH RETURN CODES.
+//!                 30-HOUR DROP DELAY, REVERSIBLE `~/.tgc_trash` STAGING,
+//!                 CIRCUIT BREAKERS, AND JCL-STYLE RUST BATCH JOBS.
 //!
 //! ENVIRONMENT DIVISION.
 //!   CONFIGURATION SECTION.
@@ -16,13 +17,14 @@
 //!       FD LEDGER-FILE -> "~/Library/Application Support/tgc/ledger.dat"
 //!       FD AUDIT-FILE  -> "~/Library/Application Support/tgc/audit.log"
 //!       FD IGNORE-FILE -> "~/Library/Application Support/tgc/ignore.dat"
+//!       FD TRASH-DIR   -> "~/.tgc_trash"
 //!
 //! DATA DIVISION (WORKING-STORAGE).
-//!   01 WS-RETURN-CODES.
+//!   01 WS-RETURN-CODES (FROM `crate::jcl`).
 //!      05 RC-OK           PIC 9(02) VALUE 00.  (* CLEAN RUN                 *)
-//!      05 RC-WARNING      PIC 9(02) VALUE 04.  (* ORPHANS DETECTED/TRACKED  *)
+//!      05 RC-WARNING      PIC 9(02) VALUE 04.  (* ORPHANS / IN-USE SKIPPED  *)
 //!      05 RC-PARTIAL-ERR  PIC 9(02) VALUE 08.  (* PERMISSION/PLIST ERROR    *)
-//!      05 RC-SEVERE-ERR   PIC 9(02) VALUE 12.  (* LEDGER CORRUPT/WRITE FAIL *)
+//!      05 RC-SEVERE-ERR   PIC 9(02) VALUE 12.  (* CIRCUIT BREAKER / CORRUPT *)
 //!
 //! PROCEDURE DIVISION.
 //!   step_1000_index_roots()
@@ -34,6 +36,7 @@
 
 mod cli;
 mod diag;
+mod jcl;
 mod ledger;
 mod roots;
 mod scanner;
@@ -45,40 +48,50 @@ use std::process::ExitCode;
 
 use cli::{Command, VERSION};
 use diag::{format_bytes, format_duration, shorten_home, Diagnostic, Printer, SysprintSummary};
+use jcl::{Cond, Dd, Disp, Job, Step, RC_OK, RC_PARTIAL_ERR, RC_SEVERE_ERR, RC_WARNING};
 use ledger::{now_epoch_secs, FileDescriptors, Ledger, ReconcileReport, DROP_TTL_SECS};
-use roots::OwnerIndex;
+use roots::{OwnerIndex, MIN_ACTIVE_APP_BUNDLES};
 use scanner::ScanSummary;
-use sweeper::{SweepOptions, SweepReport};
+use sweeper::{
+    PurgeOptions, SweepOptions, SweepReport, MAX_SWEEP_BYTES, MAX_SWEEP_ITEMS,
+    TRASH_PURGE_TTL_SECS,
+};
 
 // ======================================================================
 // DATA DIVISION — WORKING-STORAGE SECTION
 // ======================================================================
 
-/// `RC = 00` — Clean run; zero dangling references found.
-pub const RC_OK: u8 = 0;
-/// `RC = 04` — Warning; dangling references detected or quarantined (30-hour timer active).
-pub const RC_WARNING: u8 = 4;
-/// `RC = 08` — Partial error; permission denied on a target path or unreadable `Info.plist`.
-pub const RC_PARTIAL_ERR: u8 = 8;
-/// `RC = 12` — Severe error; `ledger.dat` corruption or failed atomic write.
-pub const RC_SEVERE_ERR: u8 = 12;
-
-struct JobContext {
+struct JobState {
     home: PathBuf,
     fds: FileDescriptors,
+    now: u64,
+    ledger: Ledger,
+    owners: OwnerIndex,
+    scan: ScanSummary,
+    reconcile: ReconcileReport,
+    sweep: SweepReport,
     sysprint: SysprintSummary,
 }
 
-impl JobContext {
-    fn escalate_rc(&mut self, rc: u8) {
-        if rc > self.sysprint.final_rc {
-            self.sysprint.final_rc = rc;
+impl JobState {
+    fn init(home: PathBuf, cli_ledger: Option<PathBuf>) -> Self {
+        let fds = FileDescriptors::resolve(&home, cli_ledger);
+        Self {
+            home,
+            fds,
+            now: now_epoch_secs(),
+            ledger: Ledger::default(),
+            owners: OwnerIndex::default(),
+            scan: ScanSummary::default(),
+            reconcile: ReconcileReport::default(),
+            sweep: SweepReport::default(),
+            sysprint: SysprintSummary::default(),
         }
     }
 }
 
 // ======================================================================
-// PROCEDURE DIVISION
+// PROCEDURE DIVISION — JCL-STYLE RUST JOB SUBMISSION
 // ======================================================================
 
 fn main() -> ExitCode {
@@ -111,7 +124,7 @@ fn main() -> ExitCode {
             ExitCode::from(RC_OK)
         }
         cmd => {
-            let Some(mut ctx) = step_0000_init_environment(parsed.ledger_path) else {
+            let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
                 printer.emit(
                     &Diagnostic::error("could not determine `$HOME` directory")
                         .code("E0002")
@@ -124,226 +137,377 @@ fn main() -> ExitCode {
                 return step_9000_emit_sysprint(&printer, &summary);
             };
 
+            let mut state = JobState::init(home, parsed.ledger_path);
+
             match cmd {
-                Command::Check { verbose } => run_check_job(&mut ctx, verbose, &printer),
-                Command::Status { verbose } => run_status_job(&mut ctx, verbose, &printer),
+                Command::Check {
+                    write_ledger,
+                    verbose,
+                } => submit_check_job(&mut state, write_ledger, verbose, &printer),
+                Command::Status { verbose } => submit_status_job(&mut state, verbose, &printer),
                 Command::Sweep {
                     execute,
                     force,
                     verbose,
-                } => run_sweep_job(&mut ctx, execute, force, verbose, &printer),
+                } => submit_sweep_job(&mut state, execute, force, verbose, &printer),
                 Command::Protect {
                     target,
                     remove,
                     list,
-                } => run_protect_job(&mut ctx, target, remove, list, &printer),
+                } => submit_protect_job(&mut state, target, remove, list, &printer),
+                Command::Restore { target } => submit_restore_job(&mut state, target, &printer),
+                Command::Purge {
+                    execute,
+                    force,
+                    verbose,
+                } => submit_purge_job(&mut state, execute, force, verbose, &printer),
                 Command::Help | Command::Version => unreachable!(),
             }
         }
     }
 }
 
-/// ENVIRONMENT DIVISION initialization — resolves `FD LEDGER-FILE`, `FD AUDIT-FILE`, `FD IGNORE-FILE`.
-fn step_0000_init_environment(cli_ledger: Option<PathBuf>) -> Option<JobContext> {
-    let home = env::var_os("HOME").map(PathBuf::from)?;
-    let fds = FileDescriptors::resolve(&home, cli_ledger);
-    Some(JobContext {
-        home,
-        fds,
-        sysprint: SysprintSummary::default(),
-    })
+/// JCL-style Rust job deck: `//TGCCHECK JOB CLASS=A,MSGCLASS=X`
+fn submit_check_job(
+    state: &mut JobState,
+    write_ledger: bool,
+    verbose: bool,
+    printer: &Printer,
+) -> ExitCode {
+    let ledger_disp = if write_ledger { Disp::Old } else { Disp::Shr };
+    let report = Job::new("TGCCHECK", "TGC-MAC LIBRARY OWNERSHIP CHECK")
+        .class('A')
+        .msgclass('X')
+        .dd(Dd::path("LEDGER", &state.fds.ledger_file, ledger_disp))
+        .dd(Dd::path("IGNORE", &state.fds.ignore_file, Disp::Shr))
+        .dd(Dd::sysout("SYSPRINT"))
+        .step(
+            Step::exec("STEP0000", "TGC-LOAD", |s: &mut JobState| {
+                step_0000_load_ledger(s, printer)
+            })
+            .cond(Cond::Always),
+        )
+        .step(
+            Step::exec("STEP1000", "TGC-ROOTS", |s: &mut JobState| {
+                step_1000_index_roots(s, verbose, printer)
+            })
+            .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
+        )
+        .step(
+            Step::exec("STEP2000", "TGC-SCAN", |s: &mut JobState| {
+                step_2000_scan_library(s, verbose, printer)
+            })
+            .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
+        )
+        .step(
+            Step::exec("STEP3000", "TGC-LEDGR", |s: &mut JobState| {
+                step_3000_update_ledger(s, write_ledger, verbose, printer)
+            })
+            .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
+        )
+        .submit(state, verbose, printer);
+
+    state.sysprint.final_rc = report.max_cc;
+    step_9000_emit_sysprint(printer, &state.sysprint)
 }
 
-/// Loads `FD LEDGER-FILE` and optional `FD IGNORE-FILE`.
-/// Corrupt `ledger.dat` escalates immediately to `RC = 12`.
-fn load_ledger_and_ignores(ctx: &mut JobContext, printer: &Printer) -> Option<Ledger> {
-    let mut ledger = match Ledger::load(&ctx.fds.ledger_file) {
-        Ok(l) => l,
+/// JCL-style Rust job deck: `//TGCSTAT  JOB CLASS=A,MSGCLASS=X`
+fn submit_status_job(state: &mut JobState, verbose: bool, printer: &Printer) -> ExitCode {
+    let report = Job::new("TGCSTAT", "TGC-MAC QUARANTINE LEDGER STATUS")
+        .class('A')
+        .msgclass('X')
+        .dd(Dd::path("LEDGER", &state.fds.ledger_file, Disp::Shr))
+        .dd(Dd::path("IGNORE", &state.fds.ignore_file, Disp::Shr))
+        .dd(Dd::sysout("SYSPRINT"))
+        .step(
+            Step::exec("STEP0000", "TGC-LOAD", |s: &mut JobState| {
+                step_0000_load_ledger(s, printer)
+            })
+            .cond(Cond::Always),
+        )
+        .step(
+            Step::exec("STEP5000", "TGC-STAT", |s: &mut JobState| {
+                step_5000_report_status(s, verbose, printer)
+            })
+            .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
+        )
+        .submit(state, verbose, printer);
+
+    state.sysprint.final_rc = report.max_cc;
+    step_9000_emit_sysprint(printer, &state.sysprint)
+}
+
+/// JCL-style Rust job deck: `//TGCSWEEP JOB CLASS=A,MSGCLASS=X`
+fn submit_sweep_job(
+    state: &mut JobState,
+    execute: bool,
+    force: bool,
+    verbose: bool,
+    printer: &Printer,
+) -> ExitCode {
+    let ledger_disp = if execute { Disp::Old } else { Disp::Shr };
+    let report = Job::new("TGCSWEEP", "TGC-MAC REVERSIBLE TRASH SWEEP")
+        .class('A')
+        .msgclass('X')
+        .dd(Dd::path("LEDGER", &state.fds.ledger_file, ledger_disp))
+        .dd(Dd::path("IGNORE", &state.fds.ignore_file, Disp::Shr))
+        .dd(Dd::path("TRASHDIR", &state.fds.trash_dir, Disp::Old))
+        .dd(Dd::path("AUDITLOG", &state.fds.audit_file, Disp::Mod))
+        .dd(Dd::sysout("SYSPRINT"))
+        .step(
+            Step::exec("STEP0000", "TGC-LOAD", |s: &mut JobState| {
+                step_0000_load_ledger(s, printer)
+            })
+            .cond(Cond::Always),
+        )
+        .step(
+            Step::exec("STEP1000", "TGC-ROOTS", |s: &mut JobState| {
+                if s.ledger.quarantined.is_empty() {
+                    return RC_OK;
+                }
+                step_1000_index_roots(s, verbose, printer)
+            })
+            .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
+        )
+        .step(
+            Step::exec("STEP4000", "TGC-SWEEP", |s: &mut JobState| {
+                step_4000_sweep_expired(
+                    s,
+                    SweepOptions {
+                        execute,
+                        force,
+                        check_lsof: true,
+                    },
+                    verbose,
+                    printer,
+                )
+            })
+            .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
+        )
+        .submit(state, verbose, printer);
+
+    state.sysprint.final_rc = report.max_cc;
+    step_9000_emit_sysprint(printer, &state.sysprint)
+}
+
+/// JCL-style Rust job deck: `//TGCPROT  JOB CLASS=A,MSGCLASS=X`
+fn submit_protect_job(
+    state: &mut JobState,
+    target: Option<String>,
+    remove: bool,
+    list: bool,
+    printer: &Printer,
+) -> ExitCode {
+    let ledger_disp = if list { Disp::Shr } else { Disp::Old };
+    let report = Job::new("TGCPROT", "TGC-MAC STATIC PROTECTION PIN")
+        .class('A')
+        .msgclass('X')
+        .dd(Dd::path("LEDGER", &state.fds.ledger_file, ledger_disp))
+        .dd(Dd::path("IGNORE", &state.fds.ignore_file, Disp::Shr))
+        .dd(Dd::sysout("SYSPRINT"))
+        .step(
+            Step::exec("STEP0000", "TGC-LOAD", |s: &mut JobState| {
+                step_0000_load_ledger(s, printer)
+            })
+            .cond(Cond::Always),
+        )
+        .step(
+            Step::exec("STEP6000", "TGC-PROT", move |s: &mut JobState| {
+                step_6000_manage_protect(s, target, remove, list, printer)
+            })
+            .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
+        )
+        .submit(state, false, printer);
+
+    state.sysprint.final_rc = report.max_cc;
+    step_9000_emit_sysprint(printer, &state.sysprint)
+}
+
+/// JCL-style Rust job deck: `//TGCREST  JOB CLASS=A,MSGCLASS=X`
+fn submit_restore_job(state: &mut JobState, target: String, printer: &Printer) -> ExitCode {
+    let report = Job::new("TGCREST", "TGC-MAC TRASH RESTORE & PROTECT")
+        .class('A')
+        .msgclass('X')
+        .dd(Dd::path("LEDGER", &state.fds.ledger_file, Disp::Old))
+        .dd(Dd::path("TRASHDIR", &state.fds.trash_dir, Disp::Old))
+        .dd(Dd::path("AUDITLOG", &state.fds.audit_file, Disp::Mod))
+        .dd(Dd::sysout("SYSPRINT"))
+        .step(
+            Step::exec("STEP0000", "TGC-LOAD", |s: &mut JobState| {
+                step_0000_load_ledger(s, printer)
+            })
+            .cond(Cond::Always),
+        )
+        .step(
+            Step::exec("STEP7000", "TGC-REST", move |s: &mut JobState| {
+                step_7000_restore_item(s, &target, printer)
+            })
+            .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
+        )
+        .submit(state, false, printer);
+
+    state.sysprint.final_rc = report.max_cc;
+    step_9000_emit_sysprint(printer, &state.sysprint)
+}
+
+/// JCL-style Rust job deck: `//TGCPURGE JOB CLASS=A,MSGCLASS=X`
+fn submit_purge_job(
+    state: &mut JobState,
+    execute: bool,
+    force: bool,
+    verbose: bool,
+    printer: &Printer,
+) -> ExitCode {
+    let report = Job::new("TGCPURGE", "TGC-MAC 7-DAY TRASH PURGE")
+        .class('A')
+        .msgclass('X')
+        .dd(Dd::path("TRASHDIR", &state.fds.trash_dir, Disp::Old))
+        .dd(Dd::path("AUDITLOG", &state.fds.audit_file, Disp::Mod))
+        .dd(Dd::sysout("SYSPRINT"))
+        .step(
+            Step::exec("STEP8000", "TGC-PURG", |s: &mut JobState| {
+                step_8000_purge_trash(s, PurgeOptions { execute, force }, printer)
+            })
+            .cond(Cond::Always),
+        )
+        .submit(state, verbose, printer);
+
+    state.sysprint.final_rc = report.max_cc;
+    step_9000_emit_sysprint(printer, &state.sysprint)
+}
+
+// ======================================================================
+// NUMBERED COBOL PROCEDURAL PARAGRAPHS
+// ======================================================================
+
+/// `step_0000_load_ledger()` — Opens `FD LEDGER-FILE` and `FD IGNORE-FILE`.
+fn step_0000_load_ledger(state: &mut JobState, printer: &Printer) -> u8 {
+    match Ledger::load(&state.fds.ledger_file) {
+        Ok(ledger) => state.ledger = ledger,
         Err(err) => {
             printer.emit(
                 &Diagnostic::error(format!("failed to load FD LEDGER-FILE: {err}"))
                     .code("E0100")
-                    .location(shorten_home(&ctx.fds.ledger_file, &ctx.home))
+                    .location(shorten_home(&state.fds.ledger_file, &state.home))
                     .help("verify or back up ledger.dat before re-running `tgc check`"),
             );
-            ctx.escalate_rc(RC_SEVERE_ERR);
-            return None;
+            return RC_SEVERE_ERR;
         }
-    };
+    }
 
-    if let Err(err) = ledger.load_ignore_file(&ctx.fds.ignore_file) {
+    if let Err(err) = state.ledger.load_ignore_file(&state.fds.ignore_file) {
         printer.emit(
             &Diagnostic::warning(format!("could not read FD IGNORE-FILE: {err}"))
                 .code("W0100")
-                .location(shorten_home(&ctx.fds.ignore_file, &ctx.home)),
+                .location(shorten_home(&state.fds.ignore_file, &state.home)),
         );
-        ctx.escalate_rc(RC_PARTIAL_ERR);
+        return RC_PARTIAL_ERR;
     }
 
-    Some(ledger)
+    RC_OK
 }
 
-/// PROCEDURE DIVISION — `step_1000_index_roots()`
-/// Indexes all active macOS `.app` bundles and `$PATH` CLI binary owners.
-fn step_1000_index_roots(ctx: &mut JobContext, verbose: bool, printer: &Printer) -> OwnerIndex {
-    printer.status("Indexing", "macOS .app bundles and $PATH owners");
-    let owners = OwnerIndex::build(&ctx.home);
-    ctx.sysprint.roots_indexed = owners.total_roots();
+/// `step_1000_index_roots()` — Indexes active `.app` bundles (depth 3) and `$PATH` CLI owners.
+/// Enforces the Zero-Root Abort circuit breaker (`RC = 12`) if fewer than 10 `.app` bundles are found.
+fn step_1000_index_roots(state: &mut JobState, verbose: bool, printer: &Printer) -> u8 {
+    printer.status("Indexing", "macOS .app bundles (depth 3) and $PATH owners");
+    state.owners = OwnerIndex::build(&state.home);
+    state.sysprint.roots_indexed = state.owners.total_roots();
 
-    if !owners.partial_errors.is_empty() {
-        ctx.escalate_rc(RC_PARTIAL_ERR);
+    // Circuit Breaker: Zero-Root Abort (`RC = 12`)
+    if state.owners.app_bundle_count < MIN_ACTIVE_APP_BUNDLES {
+        printer.emit(
+            &Diagnostic::error(format!(
+                "circuit breaker tripped: only {} active .app bundle(s) indexed (minimum required: {MIN_ACTIVE_APP_BUNDLES})",
+                state.owners.app_bundle_count
+            ))
+            .code("E0112")
+            .note("aborting batch job to prevent false-positive sweeps from an unmounted volume or permissions glitch")
+            .help("verify `/Applications` and `/System/Applications` are mounted and readable"),
+        );
+        return RC_SEVERE_ERR;
+    }
+
+    if !state.owners.partial_errors.is_empty() {
         if verbose {
-            for (path, reason) in &owners.partial_errors {
+            for (path, reason) in &state.owners.partial_errors {
                 printer.emit(
                     &Diagnostic::warning(format!("owner index partial error: {reason}"))
                         .code("W0108")
-                        .location(shorten_home(path, &ctx.home)),
+                        .location(shorten_home(path, &state.home)),
                 );
             }
         }
+        return RC_PARTIAL_ERR;
     }
 
-    owners
+    RC_OK
 }
 
-/// PROCEDURE DIVISION — `step_2000_scan_library()`
-/// Walks `~/Library/` metadata categories and applies safelist/protection filters.
-fn step_2000_scan_library(
-    ctx: &mut JobContext,
-    owners: &OwnerIndex,
-    ledger: &Ledger,
-    verbose: bool,
-    printer: &Printer,
-) -> ScanSummary {
+/// `step_2000_scan_library()` — Walks `~/Library/` metadata categories with safelist filtering.
+fn step_2000_scan_library(state: &mut JobState, verbose: bool, printer: &Printer) -> u8 {
     printer.status(
         "Checking",
         &format!(
             "~/Library ({} apps, {} CLI binaries indexed)",
-            owners.app_bundle_count, owners.cli_binary_count
+            state.owners.app_bundle_count, state.owners.cli_binary_count
         ),
     );
-    let scan = scanner::scan_library(&ctx.home, owners, ledger);
-    ctx.sysprint.targets_scanned = scan.total_inspected;
+    state.scan = scanner::scan_library(&state.home, &state.owners, &state.ledger);
+    state.sysprint.targets_scanned = state.scan.total_inspected;
 
-    if !scan.partial_errors.is_empty() {
-        ctx.escalate_rc(RC_PARTIAL_ERR);
+    if !state.scan.partial_errors.is_empty() {
         if verbose {
-            for (path, reason) in &scan.partial_errors {
+            for (path, reason) in &state.scan.partial_errors {
                 printer.emit(
                     &Diagnostic::warning(format!("library scan partial error: {reason}"))
                         .code("W0109")
-                        .location(shorten_home(path, &ctx.home)),
+                        .location(shorten_home(path, &state.home)),
                 );
             }
         }
+        return RC_PARTIAL_ERR;
     }
 
-    scan
+    RC_OK
 }
 
-/// PROCEDURE DIVISION — `step_3000_update_ledger()`
-/// Reconciles detected dangling references into fixed-width `ledger.dat` via atomic write.
+/// `step_3000_update_ledger()` — Reconciles dangling references, atomically writes `ledger.dat`
+/// (when `write_ledger` is true), and emits `rustc`-style diagnostics. Never deletes target files.
 fn step_3000_update_ledger(
-    ctx: &mut JobContext,
-    ledger: &mut Ledger,
-    scan: &ScanSummary,
-    now: u64,
+    state: &mut JobState,
+    write_ledger: bool,
+    verbose: bool,
     printer: &Printer,
-) -> Option<ReconcileReport> {
-    let dangling_tuples: Vec<(PathBuf, String, u64)> = scan
+) -> u8 {
+    let dangling_tuples: Vec<(PathBuf, String, u64)> = state
+        .scan
         .dangling
         .iter()
         .map(|d| (d.path.clone(), d.identifier.clone(), d.size_bytes))
         .collect();
 
-    let report = ledger.reconcile(now, &dangling_tuples);
-    ctx.sysprint.orphans_tracked = ledger.quarantined.len();
+    state.reconcile = state.ledger.reconcile(state.now, &dangling_tuples);
+    state.sysprint.orphans_tracked = state.ledger.quarantined.len();
 
-    if let Err(err) = ledger.save(&ctx.fds.ledger_file) {
-        printer.emit(
-            &Diagnostic::error(format!("atomic write to FD LEDGER-FILE failed: {err}"))
-                .code("E0101")
-                .location(shorten_home(&ctx.fds.ledger_file, &ctx.home)),
-        );
-        ctx.escalate_rc(RC_SEVERE_ERR);
-        return None;
-    }
-
-    Some(report)
-}
-
-/// PROCEDURE DIVISION — `step_4000_sweep_expired()`
-/// Evaluates 30-hour TTL, stages & deletes expired items (or dry-runs), and writes `FD AUDIT-FILE`.
-fn step_4000_sweep_expired(
-    ctx: &mut JobContext,
-    ledger: &mut Ledger,
-    owners: &OwnerIndex,
-    now: u64,
-    opts: SweepOptions,
-    printer: &Printer,
-) -> SweepReport {
-    let mode_label = if opts.execute { "EXECUTE" } else { "DRY-RUN" };
-    printer.status(
-        "Sweeping",
-        &format!(
-            "mode={mode_label}{} (re-verifying active owners)",
-            if opts.force { ", force=true" } else { "" }
-        ),
-    );
-
-    ctx.sysprint.targets_scanned = ledger.quarantined.len();
-    let report = sweeper::sweep(ledger, owners, &ctx.home, &ctx.fds.audit_file, now, opts);
-
-    if opts.execute {
-        ctx.sysprint.items_swept = report.dropped.len();
-        if let Err(err) = ledger.save(&ctx.fds.ledger_file) {
+    if write_ledger {
+        if let Err(err) = state.ledger.save(&state.fds.ledger_file) {
             printer.emit(
                 &Diagnostic::error(format!("atomic write to FD LEDGER-FILE failed: {err}"))
                     .code("E0101")
-                    .location(shorten_home(&ctx.fds.ledger_file, &ctx.home)),
+                    .location(shorten_home(&state.fds.ledger_file, &state.home)),
             );
-            ctx.escalate_rc(RC_SEVERE_ERR);
+            return RC_SEVERE_ERR;
         }
     }
 
-    ctx.sysprint.orphans_tracked = ledger.quarantined.len();
-
-    if !report.errors.is_empty() {
-        ctx.escalate_rc(RC_PARTIAL_ERR);
-    } else if !ledger.quarantined.is_empty() || (report.dry_run && !report.dropped.is_empty()) {
-        ctx.escalate_rc(RC_WARNING);
-    }
-
-    report
-}
-
-/// PROCEDURE DIVISION — `step_9000_emit_sysprint()`
-/// Prints the tabular `SYSPRINT` batch summary and exits with the JCL condition code.
-fn step_9000_emit_sysprint(printer: &Printer, summary: &SysprintSummary) -> ExitCode {
-    printer.emit_sysprint(summary);
-    ExitCode::from(summary.final_rc)
-}
-
-fn run_check_job(ctx: &mut JobContext, verbose: bool, printer: &Printer) -> ExitCode {
-    let Some(mut ledger) = load_ledger_and_ignores(ctx, printer) else {
-        return step_9000_emit_sysprint(printer, &ctx.sysprint);
-    };
-
-    let owners = step_1000_index_roots(ctx, verbose, printer);
-    let scan = step_2000_scan_library(ctx, &owners, &ledger, verbose, printer);
-    let now = now_epoch_secs();
-
-    let Some(report) = step_3000_update_ledger(ctx, &mut ledger, &scan, now, printer) else {
-        return step_9000_emit_sysprint(printer, &ctx.sysprint);
-    };
-
-    for entry in &report.resurrected {
+    for entry in &state.reconcile.resurrected {
         printer.emit(
             &Diagnostic::info(format!(
                 "reference `{}` is no longer dangling (removed from quarantine)",
                 entry.identifier
             ))
-            .location(shorten_home(&entry.path, &ctx.home)),
+            .location(shorten_home(&entry.path, &state.home)),
         );
     }
 
@@ -352,10 +516,10 @@ fn run_check_job(ctx: &mut JobContext, verbose: bool, printer: &Printer) -> Exit
     let mut expired_count = 0usize;
     let mut total_bytes = 0u64;
 
-    for d in &scan.dangling {
+    for d in &state.scan.dangling {
         total_bytes = total_bytes.saturating_add(d.size_bytes);
-        let q = ledger.quarantined.get(&d.path);
-        let is_expired = q.map(|e| e.is_expired(now)).unwrap_or(false);
+        let q = state.ledger.quarantined.get(&d.path);
+        let is_expired = q.map(|e| e.is_expired(state.now)).unwrap_or(false);
         if is_expired {
             expired_count += 1;
         }
@@ -365,17 +529,19 @@ fn run_check_job(ctx: &mut JobContext, verbose: bool, printer: &Printer) -> Exit
                 (
                     "W0102",
                     format!(
-                        "dangling reference in ~/Library/{} is eligible for drop",
+                        "dangling reference in ~/Library/{} is eligible for trash staging",
                         d.category
                     ),
                     format!(
-                        "size: {} | quarantine TTL: {} elapsed (ready to drop)",
+                        "size: {} | quarantine TTL: {} elapsed (ready for ~/.tgc_trash)",
                         format_bytes(d.size_bytes),
                         format_duration(DROP_TTL_SECS)
                     ),
                 )
             } else {
-                let rem = q.map(|e| e.remaining_secs(now)).unwrap_or(DROP_TTL_SECS);
+                let rem = q
+                    .map(|e| e.remaining_secs(state.now))
+                    .unwrap_or(DROP_TTL_SECS);
                 (
                     "W0101",
                     format!("dangling reference found in ~/Library/{}", d.category),
@@ -390,14 +556,14 @@ fn run_check_job(ctx: &mut JobContext, verbose: bool, printer: &Printer) -> Exit
 
             let diag = Diagnostic::warning(msg)
                 .code(code)
-                .location(shorten_home(&d.path, &ctx.home))
+                .location(shorten_home(&d.path, &state.home))
                 .note(format!(
                     "zero active owners found for `{}` in /Applications or $PATH",
                     d.identifier
                 ))
                 .note(ttl_note)
                 .help(format!(
-                    "run `tgc protect \"{}\"` to pin with `'static` lifetime",
+                    "run `tgc protect \"{}\"` to pin with `'static` (P) lifetime",
                     d.identifier
                 ));
             printer.emit(&diag);
@@ -405,8 +571,8 @@ fn run_check_job(ctx: &mut JobContext, verbose: bool, printer: &Printer) -> Exit
         }
     }
 
-    if scan.dangling.len() > max_display {
-        let omitted = scan.dangling.len() - max_display;
+    if state.scan.dangling.len() > max_display {
+        let omitted = state.scan.dangling.len() - max_display;
         printer.emit(
             &Diagnostic::info(format!(
                 "... and {omitted} more dangling reference(s) omitted"
@@ -415,24 +581,25 @@ fn run_check_job(ctx: &mut JobContext, verbose: bool, printer: &Printer) -> Exit
         );
     }
 
-    if scan.dangling.is_empty() {
+    if state.scan.dangling.is_empty() {
         printer.status(
             "Finished",
             &format!(
                 "0 dangling references ({} owned, {} safelisted, {} protected)",
-                scan.owned_count, scan.safelisted_count, scan.protected_count
+                state.scan.owned_count, state.scan.safelisted_count, state.scan.protected_count
             ),
         );
+        RC_OK
     } else {
-        ctx.escalate_rc(RC_WARNING);
         printer.status_warn(
             "Finished",
             &format!(
-                "{} dangling reference(s) ({} total; {} newly quarantined, {} ready to drop)",
-                scan.dangling.len(),
+                "{} dangling reference(s) ({} total; {} newly quarantined, {} ready to stage){}",
+                state.scan.dangling.len(),
                 format_bytes(total_bytes),
-                report.newly_quarantined.len(),
+                state.reconcile.newly_quarantined.len(),
                 expired_count,
+                if write_ledger { "" } else { " [dry-run: ledger not written]" }
             ),
         );
         if expired_count > 0 {
@@ -440,28 +607,203 @@ fn run_check_job(ctx: &mut JobContext, verbose: bool, printer: &Printer) -> Exit
                 &Diagnostic::info(format!(
                     "{expired_count} item(s) have passed the 30-hour drop delay"
                 ))
-                .help("preview with `tgc sweep` or drop with `tgc sweep --execute`"),
+                .help("preview with `tgc sweep` or stage reversibly with `tgc sweep --execute`"),
+            );
+        }
+        RC_WARNING
+    }
+}
+
+/// `step_4000_sweep_expired()` — Stages expired references into `~/.tgc_trash/<ts>/`
+/// with `manifest.dat` (or previews in dry-run), enforcing `lsof` open-handle checks,
+/// Max Sweep Cap (15 items / 2 GiB), and Canonical Path Lock.
+fn step_4000_sweep_expired(
+    state: &mut JobState,
+    opts: SweepOptions,
+    verbose: bool,
+    printer: &Printer,
+) -> u8 {
+    if state.ledger.quarantined.is_empty() {
+        printer.emit(
+            &Diagnostic::info("nothing in quarantine to sweep")
+                .help("run `tgc check` first to index dangling references"),
+        );
+        return RC_OK;
+    }
+
+    let mode_label = if opts.execute { "EXECUTE" } else { "DRY-RUN" };
+    printer.status(
+        "Sweeping",
+        &format!(
+            "mode={mode_label}{} (checking lsof handles, canonical lock, and sweep cap)",
+            if opts.force { ", force=true" } else { "" }
+        ),
+    );
+
+    state.sysprint.targets_scanned = state.ledger.quarantined.len();
+    state.sweep = sweeper::sweep(
+        &mut state.ledger,
+        &state.owners,
+        &state.home,
+        &state.fds.trash_dir,
+        &state.fds.audit_file,
+        state.now,
+        opts,
+    );
+
+    // Report any active handles skipped via lsof
+    for entry in &state.sweep.skipped_in_use {
+        printer.emit(
+            &Diagnostic::warning("skipped item with open file handles (`lsof` active)")
+                .code("W0204")
+                .location(shorten_home(&entry.path, &state.home))
+                .note("a running process or daemon is actively reading/writing inside this path"),
+        );
+    }
+
+    // Circuit Breaker: Max Sweep Cap exceeded
+    if let Some(cap) = &state.sweep.cap_exceeded {
+        let cap_msg = format!(
+            "sweep safety cap exceeded: {} item(s) totaling {} (limit: {MAX_SWEEP_ITEMS} items or {})",
+            cap.item_count,
+            format_bytes(cap.total_bytes),
+            format_bytes(MAX_SWEEP_BYTES),
+        );
+        if opts.execute {
+            printer.emit(
+                &Diagnostic::error(cap_msg)
+                    .code("E0212")
+                    .note("refused to stage files to prevent high-blast-radius deletion")
+                    .help("audit targets with `tgc sweep` and pass `tgc sweep --execute --force` only after review"),
+            );
+            state.sysprint.orphans_tracked = state.ledger.quarantined.len();
+            return RC_SEVERE_ERR;
+        } else {
+            printer.emit(
+                &Diagnostic::warning(cap_msg)
+                    .code("W0212")
+                    .help("running with `--execute` will abort unless `--force` is also supplied"),
             );
         }
     }
 
-    step_9000_emit_sysprint(printer, &ctx.sysprint)
+    let mut step_rc = RC_OK;
+
+    if opts.execute {
+        state.sysprint.items_swept = state.sweep.staged.len();
+        if let Err(err) = state.ledger.save(&state.fds.ledger_file) {
+            printer.emit(
+                &Diagnostic::error(format!("atomic write to FD LEDGER-FILE failed: {err}"))
+                    .code("E0101")
+                    .location(shorten_home(&state.fds.ledger_file, &state.home)),
+            );
+            step_rc = RC_SEVERE_ERR;
+        }
+    }
+
+    state.sysprint.orphans_tracked = state.ledger.quarantined.len();
+
+    for entry in &state.sweep.staged {
+        if state.sweep.dry_run {
+            printer.emit(
+                &Diagnostic::warning("would stage dangling reference into ~/.tgc_trash (dry-run)")
+                    .code("W0201")
+                    .location(shorten_home(&entry.path, &state.home))
+                    .note(format!("size: {}", format_bytes(entry.size_bytes))),
+            );
+        } else {
+            printer.status(
+                "Trashed",
+                &format!(
+                    "{} ({})",
+                    shorten_home(&entry.path, &state.home),
+                    format_bytes(entry.size_bytes)
+                ),
+            );
+        }
+    }
+
+    if verbose {
+        for (entry, reason) in &state.sweep.skipped_safety {
+            printer.emit(
+                &Diagnostic::info(format!("skipped `{}`: {reason}", entry.identifier))
+                    .location(shorten_home(&entry.path, &state.home)),
+            );
+        }
+    }
+
+    for (path, err) in &state.sweep.errors {
+        printer.emit(
+            &Diagnostic::error(err.clone())
+                .code("E0201")
+                .location(shorten_home(path, &state.home)),
+        );
+    }
+
+    if state.sweep.dry_run {
+        printer.status_warn(
+            "Dry-Run",
+            &format!(
+                "{} item(s) eligible ({}) | {} within 30-hour TTL | {} skipped (in-use)",
+                state.sweep.staged.len(),
+                format_bytes(state.sweep.bytes_reclaimed),
+                state.sweep.skipped_ttl.len(),
+                state.sweep.skipped_in_use.len(),
+            ),
+        );
+        if !state.sweep.staged.is_empty() {
+            printer.emit(
+                &Diagnostic::info("no files were modified (safe dry-run default)")
+                    .help("pass `tgc sweep --execute` to reversibly stage these items into ~/.tgc_trash"),
+            );
+        }
+    } else {
+        printer.status(
+            "Finished",
+            &format!(
+                "staged {} item(s) into ~/.tgc_trash ({} reclaimable; {} waiting TTL, {} in-use, {} error(s))",
+                state.sweep.staged.len(),
+                format_bytes(state.sweep.bytes_reclaimed),
+                state.sweep.skipped_ttl.len(),
+                state.sweep.skipped_in_use.len(),
+                state.sweep.errors.len(),
+            ),
+        );
+        if let Some(batch) = &state.sweep.trash_batch_dir {
+            printer.emit(
+                &Diagnostic::info(format!(
+                    "reversible manifest saved at {}",
+                    shorten_home(&batch.join("manifest.dat"), &state.home)
+                ))
+                .help("use `tgc restore <path-or-id>` to undo, or `tgc purge --execute` after 7 days"),
+            );
+        }
+    }
+
+    if step_rc == RC_SEVERE_ERR {
+        RC_SEVERE_ERR
+    } else if !state.sweep.errors.is_empty() {
+        RC_PARTIAL_ERR
+    } else if !state.sweep.skipped_in_use.is_empty()
+        || !state.ledger.quarantined.is_empty()
+        || (state.sweep.dry_run && !state.sweep.staged.is_empty())
+    {
+        RC_WARNING
+    } else {
+        RC_OK
+    }
 }
 
-fn run_status_job(ctx: &mut JobContext, verbose: bool, printer: &Printer) -> ExitCode {
-    let Some(ledger) = load_ledger_and_ignores(ctx, printer) else {
-        return step_9000_emit_sysprint(printer, &ctx.sysprint);
-    };
-
-    let now = now_epoch_secs();
+/// `step_5000_report_status()` — Displays quarantined (`Q`) and protected (`P`) entries.
+fn step_5000_report_status(state: &mut JobState, verbose: bool, printer: &Printer) -> u8 {
     let mut ready = 0usize;
     let mut waiting = 0usize;
     let mut total_bytes = 0u64;
     let mut ready_bytes = 0u64;
 
-    for entry in ledger.quarantined.values() {
+    for entry in state.ledger.quarantined.values() {
         total_bytes = total_bytes.saturating_add(entry.size_bytes);
-        if entry.is_expired(now) {
+        if entry.is_expired(state.now) {
             ready += 1;
             ready_bytes = ready_bytes.saturating_add(entry.size_bytes);
         } else {
@@ -469,18 +811,16 @@ fn run_status_job(ctx: &mut JobContext, verbose: bool, printer: &Printer) -> Exi
         }
     }
 
-    ctx.sysprint.orphans_tracked = ledger.quarantined.len();
-    if !ledger.quarantined.is_empty() {
-        ctx.escalate_rc(RC_WARNING);
-    }
+    state.sysprint.orphans_tracked = state.ledger.quarantined.len();
 
-    printer.status("FD LEDGER", &shorten_home(&ctx.fds.ledger_file, &ctx.home));
-    printer.status("FD IGNORE", &shorten_home(&ctx.fds.ignore_file, &ctx.home));
+    printer.status("FD LEDGER", &shorten_home(&state.fds.ledger_file, &state.home));
+    printer.status("FD IGNORE", &shorten_home(&state.fds.ignore_file, &state.home));
+    printer.status("FD TRASH", &shorten_home(&state.fds.trash_dir, &state.home));
     printer.status(
         "Quarantine",
         &format!(
-            "{} total ({} waiting, {} ready to drop) — {} reclaimable ({} ready now)",
-            ledger.quarantined.len(),
+            "{} total ({} waiting, {} ready to stage) — {} reclaimable ({} ready now)",
+            state.ledger.quarantined.len(),
             waiting,
             ready,
             format_bytes(total_bytes),
@@ -490,34 +830,47 @@ fn run_status_job(ctx: &mut JobContext, verbose: bool, printer: &Printer) -> Exi
     printer.status(
         "Protected",
         &format!(
-            "{} `'static` rule(s) (+{} from ignore.dat)",
-            ledger.protected.len(),
-            ledger.external_ignores.len()
+            "{} [P] `'static` rule(s) (+{} from ignore.dat)",
+            state.ledger.protected.len(),
+            state.ledger.external_ignores.len()
         ),
     );
 
-    if ledger.quarantined.is_empty() {
-        printer.emit(
-            &Diagnostic::info("quarantine ledger is empty")
-                .help("run `tgc check` to scan ~/Library for dangling references"),
-        );
-        return step_9000_emit_sysprint(printer, &ctx.sysprint);
+    if !state.ledger.protected.is_empty() {
+        for entry in state.ledger.protected.values() {
+            println!(
+                "  [{}]  {}",
+                printer.green_bold("P"),
+                entry.identifier
+            );
+        }
     }
 
-    let mut entries: Vec<_> = ledger.quarantined.values().collect();
+    if state.ledger.quarantined.is_empty() {
+        printer.emit(
+            &Diagnostic::info("quarantine ledger is empty")
+                .help("run `tgc check --execute` to scan ~/Library for dangling references"),
+        );
+        return RC_OK;
+    }
+
+    let mut entries: Vec<_> = state.ledger.quarantined.values().collect();
     entries.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
 
     let limit = if verbose { usize::MAX } else { 20 };
     for entry in entries.iter().take(limit) {
-        let status_label = if entry.is_expired(now) {
-            printer.yellow_bold("READY")
+        let status_label = if entry.is_expired(state.now) {
+            printer.yellow_bold("Q/READY")
         } else {
-            printer.dim(&format!("TTL {}", format_duration(entry.remaining_secs(now))))
+            printer.dim(&format!(
+                "Q TTL {}",
+                format_duration(entry.remaining_secs(state.now))
+            ))
         };
         println!(
             "  [{status_label}] {:>9}  {}",
             format_bytes(entry.size_bytes),
-            shorten_home(&entry.path, &ctx.home)
+            shorten_home(&entry.path, &state.home)
         );
     }
 
@@ -529,73 +882,156 @@ fn run_status_job(ctx: &mut JobContext, verbose: bool, printer: &Printer) -> Exi
         );
     }
 
-    step_9000_emit_sysprint(printer, &ctx.sysprint)
+    RC_WARNING
 }
 
-fn run_sweep_job(
-    ctx: &mut JobContext,
-    execute: bool,
-    force: bool,
-    verbose: bool,
+/// `step_6000_manage_protect()` — Lists, pins (`P`), or unpins `'static` lifetime rules.
+fn step_6000_manage_protect(
+    state: &mut JobState,
+    target: Option<String>,
+    remove: bool,
+    list: bool,
     printer: &Printer,
-) -> ExitCode {
-    let Some(mut ledger) = load_ledger_and_ignores(ctx, printer) else {
-        return step_9000_emit_sysprint(printer, &ctx.sysprint);
-    };
+) -> u8 {
+    state.sysprint.orphans_tracked = state.ledger.quarantined.len();
 
-    if ledger.quarantined.is_empty() {
-        printer.emit(
-            &Diagnostic::info("nothing in quarantine to sweep")
-                .help("run `tgc check` first to index dangling references"),
+    if list {
+        printer.status(
+            "Protected",
+            &format!(
+                "{} [P] `'static` rule(s) (+{} from ignore.dat)",
+                state.ledger.protected.len(),
+                state.ledger.external_ignores.len()
+            ),
         );
-        return step_9000_emit_sysprint(printer, &ctx.sysprint);
-    }
-
-    let owners = step_1000_index_roots(ctx, verbose, printer);
-    let now = now_epoch_secs();
-    let report = step_4000_sweep_expired(
-        ctx,
-        &mut ledger,
-        &owners,
-        now,
-        SweepOptions { execute, force },
-        printer,
-    );
-
-    for entry in &report.dropped {
-        if report.dry_run {
+        if state.ledger.protected.is_empty() && state.ledger.external_ignores.is_empty() {
             printer.emit(
-                &Diagnostic::warning("would drop dangling reference (dry-run)")
-                    .code("W0201")
-                    .location(shorten_home(&entry.path, &ctx.home))
-                    .note(format!("size: {}", format_bytes(entry.size_bytes))),
+                &Diagnostic::info("no user-defined protection rules")
+                    .help("add one with `tgc protect <bundle-id-or-path>`"),
             );
         } else {
-            printer.status(
-                "Dropped",
-                &format!(
-                    "{} ({})",
-                    shorten_home(&entry.path, &ctx.home),
-                    format_bytes(entry.size_bytes)
-                ),
-            );
+            for entry in state.ledger.protected.values() {
+                println!("  [P]  'static  {}", entry.identifier);
+            }
+            for rule in &state.ledger.external_ignores {
+                println!("  [P]  ignore   {rule}");
+            }
         }
+        return RC_OK;
     }
 
-    if verbose {
-        for (entry, reason) in &report.skipped_safety {
-            printer.emit(
-                &Diagnostic::info(format!("skipped `{}`: {reason}", entry.identifier))
-                    .location(shorten_home(&entry.path, &ctx.home)),
+    let target = target.unwrap();
+
+    if remove {
+        if state.ledger.unprotect(&target) {
+            if let Err(err) = state.ledger.save(&state.fds.ledger_file) {
+                printer.emit(&Diagnostic::error(format!(
+                    "atomic write to FD LEDGER-FILE failed: {err}"
+                )));
+                return RC_SEVERE_ERR;
+            }
+            printer.status(
+                "Unpinned",
+                &format!("removed [P] `'static` protection for `{target}`"),
             );
+            return RC_OK;
         }
+        printer.emit(
+            &Diagnostic::warning(format!("`{target}` was not in the protected list"))
+                .help("run `tgc protect --list` to view active rules"),
+        );
+        return RC_WARNING;
+    }
+
+    let (inserted, released) = state.ledger.protect(target.clone(), state.now, &state.home);
+    state.sysprint.orphans_tracked = state.ledger.quarantined.len();
+
+    if let Err(err) = state.ledger.save(&state.fds.ledger_file) {
+        printer.emit(&Diagnostic::error(format!(
+            "atomic write to FD LEDGER-FILE failed: {err}"
+        )));
+        return RC_SEVERE_ERR;
+    }
+
+    if inserted {
+        printer.status(
+            "Protected",
+            &format!(
+                "`{target}` marked [P] `'static` (released {released} quarantined entry/entries)"
+            ),
+        );
+    } else {
+        printer.emit(&Diagnostic::info(format!(
+            "`{target}` is already marked [P] (`'static`)"
+        )));
+    }
+
+    RC_OK
+}
+
+/// `step_7000_restore_item()` — Moves a trashed item back to its original path and marks it `P`.
+fn step_7000_restore_item(state: &mut JobState, target: &str, printer: &Printer) -> u8 {
+    match sweeper::restore_from_trash(
+        &state.fds.trash_dir,
+        &mut state.ledger,
+        &state.home,
+        &state.fds.audit_file,
+        target,
+        state.now,
+    ) {
+        Ok(res) => {
+            if let Err(err) = state.ledger.save(&state.fds.ledger_file) {
+                printer.emit(&Diagnostic::error(format!(
+                    "restored file but failed atomic write to ledger.dat: {err}"
+                )));
+                return RC_SEVERE_ERR;
+            }
+            printer.status(
+                "Restored",
+                &format!(
+                    "`{}` -> {} ({}) — automatically marked [P] (Protected) in ledger.dat",
+                    res.identifier,
+                    shorten_home(&res.restored_path, &state.home),
+                    format_bytes(res.size_bytes),
+                ),
+            );
+            RC_OK
+        }
+        Err(reason) => {
+            printer.emit(
+                &Diagnostic::error(reason)
+                    .code("E0301")
+                    .location(shorten_home(&state.fds.trash_dir, &state.home)),
+            );
+            RC_PARTIAL_ERR
+        }
+    }
+}
+
+/// `step_8000_purge_trash()` — Two-tier permanent purge of `~/.tgc_trash/` batches older than 7 days.
+fn step_8000_purge_trash(state: &mut JobState, opts: PurgeOptions, printer: &Printer) -> u8 {
+    let mode = if opts.execute { "EXECUTE" } else { "DRY-RUN" };
+    printer.status(
+        "Purging",
+        &format!(
+            "{} (mode={mode}, retention={}){}",
+            shorten_home(&state.fds.trash_dir, &state.home),
+            format_duration(TRASH_PURGE_TTL_SECS),
+            if opts.force { ", force=true" } else { "" }
+        ),
+    );
+
+    let report = sweeper::purge_trash(&state.fds.trash_dir, &state.fds.audit_file, state.now, opts);
+
+    if opts.execute {
+        state.sysprint.items_swept = report.purged_items;
     }
 
     for (path, err) in &report.errors {
         printer.emit(
             &Diagnostic::error(err.clone())
-                .code("E0201")
-                .location(shorten_home(path, &ctx.home)),
+                .code("E0401")
+                .location(shorten_home(path, &state.home)),
         );
     }
 
@@ -603,145 +1039,42 @@ fn run_sweep_job(
         printer.status_warn(
             "Dry-Run",
             &format!(
-                "{} item(s) eligible ({}) | {} still within 30-hour quarantine",
-                report.dropped.len(),
-                format_bytes(report.bytes_reclaimed),
-                report.skipped_ttl.len(),
+                "{} trashed item(s) eligible for permanent purge ({}) | {} batch(es) within 7-day retention",
+                report.purged_items,
+                format_bytes(report.bytes_freed),
+                report.skipped_retention,
             ),
         );
-        if !report.dropped.is_empty() {
+        if report.purged_items > 0 {
             printer.emit(
-                &Diagnostic::info("no files were modified (safe dry-run default)")
-                    .help("pass `tgc sweep --execute` to stage and drop these references"),
+                &Diagnostic::info("no trashed files were permanently deleted (safe dry-run default)")
+                    .help("pass `tgc purge --execute` to permanently erase expired trash batches"),
             );
         }
     } else {
         printer.status(
-            "Finished",
+            "Purged",
             &format!(
-                "dropped {} item(s), reclaimed {} ({} waiting on TTL, {} error(s))",
-                report.dropped.len(),
-                format_bytes(report.bytes_reclaimed),
-                report.skipped_ttl.len(),
+                "{} item(s) permanently erased ({} freed; {} batch(es) retained, {} error(s))",
+                report.purged_items,
+                format_bytes(report.bytes_freed),
+                report.skipped_retention,
                 report.errors.len(),
             ),
         );
     }
 
-    step_9000_emit_sysprint(printer, &ctx.sysprint)
-}
-
-fn run_protect_job(
-    ctx: &mut JobContext,
-    target: Option<String>,
-    remove: bool,
-    list: bool,
-    printer: &Printer,
-) -> ExitCode {
-    let Some(mut ledger) = load_ledger_and_ignores(ctx, printer) else {
-        return step_9000_emit_sysprint(printer, &ctx.sysprint);
-    };
-
-    ctx.sysprint.orphans_tracked = ledger.quarantined.len();
-
-    if list {
-        printer.status(
-            "Protected",
-            &format!(
-                "{} `'static` rule(s) (+{} from ignore.dat)",
-                ledger.protected.len(),
-                ledger.external_ignores.len()
-            ),
-        );
-        if ledger.protected.is_empty() && ledger.external_ignores.is_empty() {
-            printer.emit(
-                &Diagnostic::info("no user-defined protection rules")
-                    .help("add one with `tgc protect <bundle-id-or-path>`"),
-            );
-        } else {
-            for entry in ledger.protected.values() {
-                println!("  'static  {}", entry.identifier);
-            }
-            for rule in &ledger.external_ignores {
-                println!("  ignore   {rule}");
-            }
-        }
-        return step_9000_emit_sysprint(printer, &ctx.sysprint);
-    }
-
-    let target = target.unwrap();
-    let now = now_epoch_secs();
-
-    if remove {
-        if ledger.unprotect(&target) {
-            if let Err(err) = ledger.save(&ctx.fds.ledger_file) {
-                printer.emit(&Diagnostic::error(format!(
-                    "atomic write to FD LEDGER-FILE failed: {err}"
-                )));
-                ctx.escalate_rc(RC_SEVERE_ERR);
-                return step_9000_emit_sysprint(printer, &ctx.sysprint);
-            }
-            printer.status(
-                "Unpinned",
-                &format!("removed `'static` protection for `{target}`"),
-            );
-        } else {
-            printer.emit(
-                &Diagnostic::warning(format!("`{target}` was not in the protected list"))
-                    .help("run `tgc protect --list` to view active rules"),
-            );
-            ctx.escalate_rc(RC_WARNING);
-        }
-        return step_9000_emit_sysprint(printer, &ctx.sysprint);
-    }
-
-    let (inserted, released) = ledger.protect(target.clone(), now, &ctx.home);
-    ctx.sysprint.orphans_tracked = ledger.quarantined.len();
-
-    if let Err(err) = ledger.save(&ctx.fds.ledger_file) {
-        printer.emit(&Diagnostic::error(format!(
-            "atomic write to FD LEDGER-FILE failed: {err}"
-        )));
-        ctx.escalate_rc(RC_SEVERE_ERR);
-        return step_9000_emit_sysprint(printer, &ctx.sysprint);
-    }
-
-    if inserted {
-        printer.status(
-            "Protected",
-            &format!(
-                "`{target}` pinned with `'static` lifetime (released {released} quarantined entry/entries)"
-            ),
-        );
+    if !report.errors.is_empty() {
+        RC_PARTIAL_ERR
+    } else if report.dry_run && report.purged_items > 0 {
+        RC_WARNING
     } else {
-        printer.emit(&Diagnostic::info(format!(
-            "`{target}` is already protected (`'static`)"
-        )));
+        RC_OK
     }
-
-    step_9000_emit_sysprint(printer, &ctx.sysprint)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::Path;
-
-    #[test]
-    fn condition_code_escalation_is_monotonic() {
-        let mut ctx = JobContext {
-            home: PathBuf::from("/Users/test"),
-            fds: FileDescriptors::resolve(Path::new("/Users/test"), None),
-            sysprint: SysprintSummary::default(),
-        };
-        assert_eq!(ctx.sysprint.final_rc, RC_OK);
-        ctx.escalate_rc(RC_WARNING);
-        assert_eq!(ctx.sysprint.final_rc, RC_WARNING);
-        ctx.escalate_rc(RC_OK);
-        assert_eq!(ctx.sysprint.final_rc, RC_WARNING);
-        ctx.escalate_rc(RC_PARTIAL_ERR);
-        assert_eq!(ctx.sysprint.final_rc, RC_PARTIAL_ERR);
-        ctx.escalate_rc(RC_SEVERE_ERR);
-        assert_eq!(ctx.sysprint.final_rc, RC_SEVERE_ERR);
-    }
+/// `step_9000_emit_sysprint()` — Emits the tabular `SYSPRINT` batch summary and returns JCL `ExitCode`.
+fn step_9000_emit_sysprint(printer: &Printer, summary: &SysprintSummary) -> ExitCode {
+    printer.emit_sysprint(summary);
+    ExitCode::from(summary.final_rc)
 }

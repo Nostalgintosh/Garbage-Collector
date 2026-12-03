@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SCANNER
-//!   VERSION:      y2026.1 SV v0.00.1 (0.1.0)
+//!   VERSION:      y2026.1 SV v0.00.1-alpha
 //!   REMARKS:      ~/Library WALKER & MACOS SYSTEM SAFELIST FILTER.
 //!
 //! ENVIRONMENT DIVISION.
@@ -191,6 +191,7 @@ pub fn is_safelisted(entry_name: &str) -> bool {
             | "keychains"
             | "knowledge"
             | "launchagents"
+            | "launchservices"
             | "loginwindow"
             | "mail"
             | "messages"

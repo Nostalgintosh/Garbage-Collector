@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-ROOTS
-//!   VERSION:      y2026.1 SV v0.00.1 (0.1.0)
+//!   VERSION:      y2026.1 SV v0.00.1-alpha
 //!   REMARKS:      MACOS `.app` BUNDLE & `$PATH` ACTIVE OWNER INDEXER.
 //!
 //! ENVIRONMENT DIVISION.
@@ -32,6 +32,14 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Minimum active `.app` bundles required before `tgc` trusts the root index.
+/// Fewer than 10 triggers the Zero-Root Abort circuit breaker (`RC = 12`).
+pub const MIN_ACTIVE_APP_BUNDLES: usize = 10;
+
+/// Maximum directory depth when scanning `/Applications` and vendor subfolders
+/// (catches deeply nested suites such as `/Applications/Autodesk/maya2027/Maya.app`).
+const MAX_APP_SCAN_DEPTH: usize = 3;
 
 /// Index of all active "Owners" on the macOS system:
 /// - Installed `.app` bundles (bundle IDs, app names, display names, executables, vendor namespaces)
@@ -103,9 +111,9 @@ impl OwnerIndex {
         index
     }
 
-    /// 2000-SCAN-APP-BUNDLES
+    /// 2000-SCAN-APP-BUNDLES (Recursive depth 3 for nested vendor suites)
     fn scan_app_dir(&mut self, dir: &Path, depth: usize) {
-        if depth > 2 {
+        if depth > MAX_APP_SCAN_DEPTH {
             return;
         }
         let entries = match fs::read_dir(dir) {
@@ -137,8 +145,29 @@ impl OwnerIndex {
 
             if is_app {
                 self.index_app_bundle(&path);
-            } else if depth < 2 {
+                // If nested inside a vendor subfolder (e.g., /Applications/Autodesk/maya2027/Maya.app),
+                // index the intermediate vendor folder names as active owners too.
+                if depth > 0 {
+                    if let Some(parent_name) = dir.file_name().and_then(|n| n.to_str()) {
+                        if !parent_name.eq_ignore_ascii_case("Utilities")
+                            && !parent_name.eq_ignore_ascii_case("Applications")
+                            && !parent_name.eq_ignore_ascii_case("CoreServices")
+                        {
+                            self.insert_vendor(parent_name);
+                        }
+                    }
+                }
+            } else if depth < MAX_APP_SCAN_DEPTH {
+                let before_count = self.app_bundle_count;
                 self.scan_app_dir(&path, depth + 1);
+                // If this subfolder contained any nested .app bundles, record the subfolder's vendor name.
+                if self.app_bundle_count > before_count {
+                    if let Some(folder_name) = path.file_name().and_then(|n| n.to_str()) {
+                        if !folder_name.eq_ignore_ascii_case("Utilities") {
+                            self.insert_vendor(folder_name);
+                        }
+                    }
+                }
             }
         }
     }
@@ -214,13 +243,28 @@ impl OwnerIndex {
         if parts.len() >= 3 {
             let vendor = parts[1];
             if vendor.len() >= 3 && !is_generic_tld_or_token(vendor) {
-                self.vendor_namespaces.insert(vendor.to_string());
+                self.insert_vendor(vendor);
             }
             let product = parts[2];
             if product.len() >= 3 && !is_generic_tld_or_token(product) {
                 self.app_names.insert(product.to_string());
                 self.app_names.insert(normalize_token(product));
             }
+        }
+    }
+
+    pub fn insert_vendor(&mut self, vendor: &str) {
+        let trimmed = vendor.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.len() >= 3 && !is_generic_tld_or_token(&lower) {
+            self.vendor_namespaces.insert(lower);
+        }
+        let compact = normalize_token(trimmed);
+        if compact.len() >= 3 && !is_generic_tld_or_token(&compact) {
+            self.vendor_namespaces.insert(compact);
         }
     }
 
@@ -456,5 +500,28 @@ mod tests {
 
         assert!(!idx.has_owner("com.deleted.vaporware"));
         assert!(!idx.has_owner("Vaporware.savedState"));
+    }
+
+    #[test]
+    fn scans_nested_vendor_suites_up_to_depth_3() {
+        let base = std::env::temp_dir().join(format!("tgc_nested_app_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let nested_app = base.join("Autodesk/maya2027/Maya.app/Contents");
+        fs::create_dir_all(&nested_app).unwrap();
+        fs::write(
+            nested_app.join("Info.plist"),
+            r#"<plist><dict><key>CFBundleIdentifier</key><string>com.autodesk.Maya</string></dict></plist>"#,
+        )
+        .unwrap();
+
+        let mut idx = OwnerIndex::default();
+        idx.scan_app_dir(&base, 0);
+
+        assert_eq!(idx.app_bundle_count, 1);
+        assert!(idx.has_owner("com.autodesk.Maya"));
+        assert!(idx.has_owner("Autodesk"));
+        assert!(idx.has_owner("Maya"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

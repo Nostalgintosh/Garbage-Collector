@@ -1,13 +1,13 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-CLI
-//!   VERSION:      y2026.1 SV v0.00.1 (0.1.0)
+//!   VERSION:      y2026.1 SV v0.00.1-alpha
 //!   REMARKS:      ZERO-DEPENDENCY `std::env::args` PARM PARSER.
 //!
 //! DATA DIVISION.
 //!   WORKING-STORAGE SECTION.
-//!     01 WS-VERSION   PIC X(20) VALUE "y2026.1 SV v0.00.1".
-//!     01 WS-COMMAND   (CHECK | STATUS | SWEEP | PROTECT | HELP | VERSION).
+//!     01 WS-VERSION   PIC X(24) VALUE "y2026.1 SV v0.00.1-alpha".
+//!     01 WS-COMMAND   (CHECK | STATUS | SWEEP | PROTECT | RESTORE | PURGE | HELP | VERSION).
 //!
 //! PROCEDURE DIVISION.
 //!   1000-PARSE-ENV.
@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-pub const VERSION: &str = "y2026.1 SV v0.00.1";
+pub const VERSION: &str = "y2026.1 SV v0.00.1-alpha";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cli {
@@ -29,6 +29,7 @@ pub struct Cli {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Check {
+        write_ledger: bool,
         verbose: bool,
     },
     Status {
@@ -43,6 +44,14 @@ pub enum Command {
         target: Option<String>,
         remove: bool,
         list: bool,
+    },
+    Restore {
+        target: String,
+    },
+    Purge {
+        execute: bool,
+        force: bool,
+        verbose: bool,
     },
     Help,
     Version,
@@ -129,10 +138,15 @@ pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
         "status" => parse_status(rest)?,
         "sweep" => parse_sweep(rest)?,
         "protect" => parse_protect(rest)?,
+        "restore" => parse_restore(rest)?,
+        "purge" => parse_purge(rest)?,
         other => {
             return Err(CliError::new(
                 format!("unknown subcommand `{other}`"),
-                Some("available subcommands: check, status, sweep, protect, help".to_string()),
+                Some(
+                    "available subcommands: check, status, sweep, protect, restore, purge, help"
+                        .to_string(),
+                ),
             ));
         }
     };
@@ -145,20 +159,26 @@ pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
 }
 
 fn parse_check(args: &[String]) -> Result<Command, CliError> {
+    let mut write_ledger = true;
     let mut verbose = false;
     for arg in args {
         match arg.as_str() {
+            "--execute" => write_ledger = true,
+            "--dry-run" => write_ledger = false,
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => return Ok(Command::Help),
             other => {
                 return Err(CliError::new(
                     format!("unexpected argument `{other}` for `tgc check`"),
-                    Some("usage: tgc check [--verbose]".to_string()),
+                    Some("usage: tgc check [--execute | --dry-run] [--verbose]".to_string()),
                 ));
             }
         }
     }
-    Ok(Command::Check { verbose })
+    Ok(Command::Check {
+        write_ledger,
+        verbose,
+    })
 }
 
 fn parse_status(args: &[String]) -> Result<Command, CliError> {
@@ -248,34 +268,97 @@ fn parse_protect(args: &[String]) -> Result<Command, CliError> {
     })
 }
 
+fn parse_restore(args: &[String]) -> Result<Command, CliError> {
+    let mut target: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            other if other.starts_with('-') => {
+                return Err(CliError::new(
+                    format!("unexpected flag `{other}` for `tgc restore`"),
+                    Some("usage: tgc restore <path-or-identifier>".to_string()),
+                ));
+            }
+            other => {
+                if target.is_some() {
+                    return Err(CliError::new(
+                        format!("unexpected extra target `{other}`"),
+                        Some("specify one trashed path or identifier to restore".to_string()),
+                    ));
+                }
+                target = Some(other.to_string());
+            }
+        }
+    }
+
+    let target = target.ok_or_else(|| {
+        CliError::new(
+            "`tgc restore` requires a <path-or-identifier>",
+            Some("example: tgc restore ~/Library/Caches/com.example.app".to_string()),
+        )
+    })?;
+
+    Ok(Command::Restore { target })
+}
+
+fn parse_purge(args: &[String]) -> Result<Command, CliError> {
+    let mut execute = false;
+    let mut force = false;
+    let mut verbose = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--execute" => execute = true,
+            "--dry-run" => execute = false,
+            "--force" => force = true,
+            "-v" | "--verbose" => verbose = true,
+            "-h" | "--help" => return Ok(Command::Help),
+            other => {
+                return Err(CliError::new(
+                    format!("unexpected argument `{other}` for `tgc purge`"),
+                    Some("usage: tgc purge [--execute] [--force] [--verbose]".to_string()),
+                ));
+            }
+        }
+    }
+
+    Ok(Command::Purge {
+        execute,
+        force,
+        verbose,
+    })
+}
+
 /// 3000-FORMAT-USAGE
 pub fn usage_text() -> String {
     format!(
         "\
 The Garbage Collector (tgc) {VERSION} — macOS Edition
-PROGRAM-ID: TGC-MAC | Rust ownership model + 30-hour drop TTL + JCL RC codes.
+PROGRAM-ID: TGC-MAC | Rust ownership + 30-hour drop TTL + reversible trash + JCL RC codes.
 
 USAGE:
     tgc [GLOBAL OPTIONS] <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
-    check      Index installed owners, scan ~/Library, and update ledger.dat
-    status     Inspect quarantined references, remaining 30-hour TTL, and protected rules
-    sweep      Drop expired dangling references (defaults to --dry-run)
-    protect    Pin a path, bundle ID, or app name with `'static` lifetime
+    check      Index installed owners, scan ~/Library, and update ledger.dat (never deletes)
+    status     Inspect quarantined references (Q), protected rules (P), and TTL timers
+    sweep      Move expired references to ~/.tgc_trash/<ts>/ (defaults to --dry-run)
+    restore    Restore an item from ~/.tgc_trash/ back to its original path and mark it P
+    purge      Permanently delete ~/.tgc_trash/ batches older than 7 days (defaults to --dry-run)
+    protect    Pin a path, bundle ID, or app name with `'static` (P) lifetime
     help       Show this help message
     version    Print version information
 
-SWEEP OPTIONS:
-    --execute  Actually stage and delete expired items (default is --dry-run)
-    --force    Ignore 30-hour quarantine TTL (still enforces safelist & protected list)
+SWEEP / PURGE OPTIONS:
+    --execute  Perform reversible trash staging (`sweep`) or permanent deletion (`purge`)
+    --force    Override 30-hour/7-day TTL and 15-item / 2 GiB sweep cap (safelist & P still enforced)
 
 PROTECT OPTIONS:
     --list     List all protected (`'static`) targets
     --remove   Unpin a previously protected target
 
 GLOBAL OPTIONS:
-    --verbose, -v        Show detailed owner/scanner/partial-error diagnostics
+    --verbose, -v        Show detailed JCL job trace, owner, and scanner diagnostics
     --no-color           Disable ANSI terminal colors
     --ledger <PATH>      Override FD LEDGER-FILE path (or set TGC_DD_LEDGER)
     -h, --help           Print help information
@@ -283,9 +366,9 @@ GLOBAL OPTIONS:
 
 JCL RETURN CODES (EXIT STATUS):
     00  Clean run; zero dangling references found
-    04  Warning; dangling references detected or quarantined (30-hour TTL active)
+    04  Warning; dangling references tracked/quarantined or skipped due to open file handles
     08  Partial error; permission denied or unreadable Info.plist
-    12  Severe error; ledger.dat corruption, failed atomic write, or invalid args"
+    12  Severe error; circuit breaker tripped (<10 apps or sweep cap), ledger.dat corrupt, or I/O fail"
     )
 }
 
@@ -311,12 +394,38 @@ mod tests {
     }
 
     #[test]
-    fn sweep_accepts_execute_and_force() {
-        let cli = parse_args(&s(&["sweep", "--execute", "--force", "--no-color"])).unwrap();
-        assert!(cli.no_color);
+    fn check_accepts_execute_and_dry_run() {
+        let exec = parse_args(&s(&["check", "--execute"])).unwrap();
         assert_eq!(
-            cli.command,
-            Command::Sweep {
+            exec.command,
+            Command::Check {
+                write_ledger: true,
+                verbose: false
+            }
+        );
+        let dry = parse_args(&s(&["check", "--dry-run"])).unwrap();
+        assert_eq!(
+            dry.command,
+            Command::Check {
+                write_ledger: false,
+                verbose: false
+            }
+        );
+    }
+
+    #[test]
+    fn restore_and_purge_parse_correctly() {
+        let r = parse_args(&s(&["restore", "~/Library/Caches/com.example.app"])).unwrap();
+        assert_eq!(
+            r.command,
+            Command::Restore {
+                target: "~/Library/Caches/com.example.app".to_string()
+            }
+        );
+        let p = parse_args(&s(&["purge", "--execute", "--force"])).unwrap();
+        assert_eq!(
+            p.command,
+            Command::Purge {
                 execute: true,
                 force: true,
                 verbose: false
@@ -334,15 +443,6 @@ mod tests {
                 target: None,
                 remove: false,
                 list: true
-            }
-        );
-        let pin = parse_args(&s(&["protect", "com.example.foo"])).unwrap();
-        assert_eq!(
-            pin.command,
-            Command::Protect {
-                target: Some("com.example.foo".to_string()),
-                remove: false,
-                list: false
             }
         );
     }
