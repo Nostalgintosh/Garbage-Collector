@@ -1,6 +1,6 @@
 # Technical Specification: The Garbage Collector (`tgc`) — macOS Edition
 
-**Version:** `y2026.1 SV v0.00.4-alpha`
+**Version:** `y2026.1 SV v0.1.0`
 
 ## 1. Philosophy & Design ("Acts Like Rust")
 **The Garbage Collector (`tgc`)** treats the macOS filesystem like Rust's memory model:
@@ -69,7 +69,7 @@ tgc/
 
 ### Program Structure (COBOL Divisions)
 `src/main.rs` and core modules follow explicit COBOL division headers and numbered procedural paragraphs:
-* **IDENTIFICATION DIVISION:** Module-level doc header (`//! PROGRAM-ID: TGC-MAC`, `//! VERSION: y2026.1 SV v0.00.4-alpha`).
+* **IDENTIFICATION DIVISION:** Module-level doc header (`//! PROGRAM-ID: TGC-MAC`, `//! VERSION: y2026.1 SV v0.1.0`).
 * **ENVIRONMENT DIVISION:** `FileDescriptors` mapping `LEDGER-FILE` (`ledger.dat`), `AUDIT-FILE` (`audit.log`), `IGNORE-FILE` (`ignore.dat`), and `TRASH-DIR` (`~/.tgc_trash`).
 * **DATA DIVISION (`WORKING-STORAGE`):** Fixed-width `LedgerRecord` with `PIC` clauses (`status: u8 // PIC X(01)`, `orphaned_epoch: u64 // PIC 9(10)`, `last_seen_epoch: u64 // PIC 9(10)`, `size_bytes: u64 // PIC 9(15)`, `identifier: String // PIC X(64)`, `path: PathBuf // PIC X(256)`).
 * **PROCEDURE DIVISION:** Sequential numbered paragraphs orchestrated via `src/jcl.rs` (`Job`, `Dd`, `Disp`, `Step`, `Cond`):

@@ -1,6 +1,6 @@
 # The Garbage Collector (`tgc`) — macOS Edition
 
-**Version:** `y2026.1 SV v0.00.4-alpha` · **PROGRAM-ID:** `TGC-MAC`
+**Version:** `y2026.1 SV v0.1.0` · **PROGRAM-ID:** `TGC-MAC`
 
 `tgc` treats the macOS filesystem like Rust's memory model, built with **COBOL division discipline**, a native **JCL-style Rust** batch job engine, **blast-radius circuit breakers**, **zero-crate Google Drive backup gating**, and **reversible `.tar.gz` trash staging**.
 
