@@ -1,49 +1,43 @@
-> **SOURCE CODE DISCLOSURE NOTICE:**
-> - **Choose `MIT` or `Apache-2.0`:** You **CAN** use and modify this code **without showing your source code**.
-> - **Choose `GPL-3.0`:** You **MUST show your source code** if you modify, change, and distribute this software.
+> **SOURCE CODE DISCLOSURE NOTICE:**  
+> You **CAN** use, modify, and integrate this code into private or commercial projects **without showing your source code**, as long as you keep the original copyright and license notices.
 
 # BRIEF — Baseline Rights, Intent, & Explanation File
 **Spec Version:** BRIEF-1.0  
 **Project:** The Garbage Collector (tgc)  
-**Available License Tracks:** `MIT` | `Apache-2.0` | `GPL-3.0-only`  
-**SPDX Expression:** `MIT OR Apache-2.0 OR GPL-3.0-only`  
+**Available License Tracks:** `MIT` | `Apache-2.0`  
+**SPDX Expression:** `MIT OR Apache-2.0`  
 **Governing Legal Text:** See `/licenses/` directory
 
 ---
 
 ## 1. Purpose of This File
-This repository is multi-licensed. Before integrating this code into commercial, internal, or distributed software, adopting teams are expected to review the obligations of the specific license track they intend to use.
+This repository is dual-licensed under permissive licenses (`MIT` and `Apache-2.0`). Before integrating this code into commercial, internal, or distributed software, adopting teams are expected to review the obligations of the specific license track they intend to use.
 
 > **Legal Notice:** This `BRIEF.md` file is a plain-English compliance summary and does not replace or modify the legal text of the underlying OSI-approved licenses. It is non-binding. In the event of a conflict, the official license text in `/licenses/` governs.
 
 ---
 
-## 2. Proprietary vs. Public Breakdown
+## 2. Proprietary & Public Use Breakdown
 
-Before choosing a track, decide whether your derived work will stay **proprietary (private)** or remain **public (open-source)**:
+Both available tracks are **permissive**—there is no copyleft or source-code disclosure requirement:
 
 ### 🔒 Can Be Made Proprietary (Permissive Tracks: `MIT`, `Apache-2.0`)
 - You **can** use, modify, and integrate this code into closed-source, private, or commercial products.
-- You **do not** have to release your own source code.
+- You **do not** have to release or share your own source code.
 - **Your obligation:** Keep the original copyright and license notices (and document modified files + preserve `NOTICE` if using Apache 2.0).
-
-### 🌐 Must Remain Public (Copyleft Track: `GPL-3.0-only`)
-- You **cannot** turn distributed derivative works into closed-source proprietary software.
-- If you distribute software containing or derived from this code, you **must** make the complete corresponding source code public under `GPL-3.0`.
-- **Exception:** Purely internal use (never distributed outside your organization) does not trigger public disclosure.
 
 ---
 
 ## 3. License Track Comparison Matrix
 
-| Obligation / Right | MIT (`MIT`) | Apache 2.0 (`Apache-2.0`) | GNU GPL v3 (`GPL-3.0-only`) |
-| :--- | :--- | :--- | :--- |
-| **Commercial Use** | Permitted | Permitted | Permitted |
-| **Closed-Source Distribution** | Permitted | Permitted | **Prohibited** (Derivatives must be GPL-3.0) |
-| **Explicit Patent Grant** | No (Implied at best) | **Yes** (Includes patent retaliation) | **Yes** (Includes patent retaliation) |
-| **State Changes Required** | No | **Yes** (Document modified files) | **Yes** (State changes & dates) |
-| **Attribution / Notice** | Retain copyright & license | Retain copyright, license, & `NOTICE` | Retain copyright, license, & source offer |
-| **Liability / Warranty** | None (As-Is) | None (As-Is) | None (As-Is) |
+| Obligation / Right | MIT (`MIT`) | Apache 2.0 (`Apache-2.0`) |
+| :--- | :--- | :--- |
+| **Commercial Use** | Permitted | Permitted |
+| **Closed-Source Distribution** | Permitted | Permitted |
+| **Explicit Patent Grant** | No (Implied at best) | **Yes** (Includes patent retaliation) |
+| **State Changes Required** | No | **Yes** (Document modified files) |
+| **Attribution / Notice** | Retain copyright & license | Retain copyright, license, & `NOTICE` |
+| **Liability / Warranty** | None (As-Is) | None (As-Is) |
 
 ---
 
@@ -62,17 +56,6 @@ Before choosing a track, decide whether your derived work will stay **proprietar
 * **Watch out for:** The patent termination clause—if you sue any entity alleging this project infringes a patent, your patent licenses under Apache 2.0 for this project terminate as of the date that lawsuit is filed.
 * **What you do NOT get:** Trademark rights (Section 6); the project's name and marks are not licensed.
 
-### Track C: GNU General Public License v3.0 (only)
-* **Best for:** Teams building open-source software who want every downstream copy to stay open.
-* **What you must actually do:**
-  1. License any distributed work that contains or is derived from this code under `GPL-3.0` as a whole.
-  2. Provide the complete corresponding source code (or a written offer for it) with every binary you distribute.
-  3. Mark modified files with prominent notices stating that you changed them and the relevant date.
-  4. Keep all copyright notices, license notices, and the absence-of-warranty notice intact.
-  5. Impose no further restrictions on recipients (no extra license terms, and installation information for consumer devices under Section 6).
-* **Watch out for:** This track is GPL-3.0 **only**, not "or later." GPL-3.0 code cannot be combined with code licensed GPL-2.0-only. Starting a patent lawsuit over this code ends your rights under the license.
-* **What you do NOT get:** The ability to ship closed-source derivatives, or trademark rights.
-
 ---
 
 ## 5. Internal Adoption Declaration
@@ -82,9 +65,9 @@ Adopting teams may copy this block into their own records to document which trac
 ```text
 Project adopted:        The Garbage Collector (tgc)
 Source / version:       ____________________________ (commit or release)
-License track chosen:   [ ] MIT   [ ] Apache-2.0   [ ] GPL-3.0-only
+License track chosen:   [ ] MIT   [ ] Apache-2.0
 Intended use:           [ ] Internal only
-                        [ ] Distributed, closed-source  (MIT or Apache-2.0 only)
+                        [ ] Distributed, closed-source
                         [ ] Distributed, open-source
 Notices retained:       [ ] Copyright and license text kept with all copies
 Modified files marked:  [ ] Yes   [ ] Not applicable (MIT, or unmodified)

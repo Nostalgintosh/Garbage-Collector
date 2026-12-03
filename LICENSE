@@ -1,11 +1,10 @@
-The Garbage Collector (tgc) is multi-licensed. You may use, copy, modify and distribute it
-under the terms of any ONE of the following licenses, at your option:
+The Garbage Collector (tgc) is dual-licensed. You may use, copy, modify and distribute it
+under the terms of either of the following licenses, at your option:
 
   * MIT License                          licenses/MIT.txt
   * Apache License, Version 2.0          licenses/APACHE-2.0.txt
-  * GNU General Public License v3.0 only licenses/GPL-3.0.txt
 
-SPDX-License-Identifier: MIT OR Apache-2.0 OR GPL-3.0-only
+SPDX-License-Identifier: MIT OR Apache-2.0
 
 BRIEF.md is a plain-English summary of these licenses. It is not a license
 and does not change them; the texts in licenses/ govern.

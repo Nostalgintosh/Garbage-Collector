@@ -1,6 +1,6 @@
 # The Garbage Collector (`tgc`) — macOS Edition
 
-[![BRIEF: Multi-Licensed](https://img.shields.io/badge/BRIEF-Multi--Licensed%20%7C%20Choose%20Track-007EC6?style=flat-square)](./BRIEF.md)
+[![BRIEF: Proprietary-Safe](https://img.shields.io/badge/BRIEF-Proprietary--Safe%20(No%20Source%20Disclosure)-2EA44F?style=flat-square)](./BRIEF.md)
 
 **Version:** `y2026.1 SV v0.1.0` · **PROGRAM-ID:** `TGC-MAC`
 
@@ -59,17 +59,16 @@ See [SPEC.md](SPEC.md) for the full technical specification.
 
 ## License
 
-> **SOURCE CODE DISCLOSURE NOTICE:**
-> - **Choose `MIT` or `Apache-2.0`:** You **CAN** use and modify this code **without showing your source code**.
-> - **Choose `GPL-3.0`:** You **MUST show your source code** if you modify, change, and distribute this software.
+> **SOURCE CODE DISCLOSURE NOTICE:**  
+> You **CAN** use, modify, and integrate this code into private or commercial projects **without showing your source code**, as long as you keep the original copyright and license notices.
 
-This project is multi-licensed under **[MIT / Apache-2.0 / GPL-3.0]** (choose the track that fits your use case).
+This project is dual-licensed under **[MIT / Apache-2.0]** (choose the permissive track that fits your use case).
 
 **Before you use this code:**
 - **Commercial & internal use:** Permitted under all tracks.
-- **Closed-source distribution:** Permitted under **MIT** or **Apache 2.0**; prohibited under **GPL v3**.
-- **Attribution & notices:** You must retain the original copyright and license notices (and document modified files under Apache 2.0 or GPL v3).
+- **Closed-source distribution:** Permitted under **MIT** and **Apache 2.0** (no source code disclosure required).
+- **Attribution & notices:** You must retain the original copyright and license notices (and document modified files under Apache 2.0).
 - **Warranty:** Provided "as-is" with no liability.
 
 👉 **[Read BRIEF.md](./BRIEF.md)** for the full plain-English compliance breakdown and track comparison before integrating this project.  
-⚖️ **Official Legal Texts:** [MIT](./licenses/MIT.txt) | [Apache 2.0](./licenses/APACHE-2.0.txt) | [GPL v3](./licenses/GPL-3.0.txt)
+⚖️ **Official Legal Texts:** [MIT](./licenses/MIT.txt) | [Apache 2.0](./licenses/APACHE-2.0.txt)
