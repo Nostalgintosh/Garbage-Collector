@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-MAC
-//!   VERSION:      y2026.1 SV v0.00.2-alpha
+//!   VERSION:      y2026.1 SV v0.00.3-alpha
 //!   DATE-WRITTEN: 2026-12-02
 //!   REMARKS:      THE GARBAGE COLLECTOR (TGC) — MACOS EDITION.
 //!                 TREATS ~/Library METADATA LIKE RUST OWNERSHIP WITH A
@@ -41,6 +41,7 @@ mod diag;
 mod guard;
 mod jcl;
 mod ledger;
+mod restore;
 mod roots;
 mod scanner;
 mod sweeper;
@@ -360,16 +361,19 @@ fn submit_restore_job(state: &mut JobState, target: String, printer: &Printer) -
         .dd(Dd::path("AUDITLOG", &state.fds.audit_file, Disp::Mod))
         .dd(Dd::sysout("SYSPRINT"))
         .step(
-            Step::exec("STEP0000", "TGC-LOAD", |s: &mut JobState| {
-                step_0000_load_ledger(s, printer)
+            Step::exec("STEP5000", "TGC-REST", move |s: &mut JobState| {
+                match restore::step_5000_restore_archive(
+                    &target,
+                    &s.fds.trash_dir,
+                    &s.fds.ledger_file,
+                    &s.home,
+                    &s.fds.audit_file,
+                ) {
+                    Ok(_) => RC_OK,
+                    Err(rc) => rc,
+                }
             })
             .cond(Cond::Always),
-        )
-        .step(
-            Step::exec("STEP7000", "TGC-REST", move |s: &mut JobState| {
-                step_7000_restore_item(s, &target, printer)
-            })
-            .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
         )
         .submit(state, false, printer);
 
@@ -806,11 +810,11 @@ fn step_4000_sweep_expired(
                 state.sweep.errors.len(),
             ),
         );
-        if let Some(batch) = &state.sweep.trash_batch_dir {
+        if let Some(manifest) = &state.sweep.manifest_path {
             printer.emit(
                 &Diagnostic::info(format!(
-                    "reversible manifest saved at {}",
-                    shorten_home(&batch.join("manifest.dat"), &state.home)
+                    "reversible manifest updated at {}",
+                    shorten_home(manifest, &state.home)
                 ))
                 .help("use `tgc restore <path-or-id>` to undo, or `tgc purge --execute` after 7 days"),
             );
@@ -1003,46 +1007,7 @@ fn step_6000_manage_protect(
     RC_OK
 }
 
-/// `step_7000_restore_item()` — Moves a trashed item back to its original path and marks it `P`.
-fn step_7000_restore_item(state: &mut JobState, target: &str, printer: &Printer) -> u8 {
-    match sweeper::restore_from_trash(
-        &state.fds.trash_dir,
-        &mut state.ledger,
-        &state.home,
-        &state.fds.audit_file,
-        target,
-        state.now,
-    ) {
-        Ok(res) => {
-            if let Err(err) = state.ledger.save(&state.fds.ledger_file) {
-                printer.emit(&Diagnostic::error(format!(
-                    "restored file but failed atomic write to ledger.dat: {err}"
-                )));
-                return RC_SEVERE_ERR;
-            }
-            printer.status(
-                "Restored",
-                &format!(
-                    "`{}` -> {} ({}) — automatically marked [P] (Protected) in ledger.dat",
-                    res.identifier,
-                    shorten_home(&res.restored_path, &state.home),
-                    format_bytes(res.size_bytes),
-                ),
-            );
-            RC_OK
-        }
-        Err(reason) => {
-            printer.emit(
-                &Diagnostic::error(reason)
-                    .code("E0301")
-                    .location(shorten_home(&state.fds.trash_dir, &state.home)),
-            );
-            RC_PARTIAL_ERR
-        }
-    }
-}
-
-/// `step_8000_purge_trash()` — Two-tier permanent purge of `~/.tgc_trash/` batches older than 7 days.
+/// `step_8000_purge_trash()` — Two-tier permanent purge of `~/.tgc_trash/` archives older than 7 days.
 fn step_8000_purge_trash(state: &mut JobState, opts: PurgeOptions, printer: &Printer) -> u8 {
     let mode = if opts.execute { "EXECUTE" } else { "DRY-RUN" };
     printer.status(

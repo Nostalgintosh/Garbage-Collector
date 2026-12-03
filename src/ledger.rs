@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-LEDGER
-//!   VERSION:      y2026.1 SV v0.00.2-alpha
+//!   VERSION:      y2026.1 SV v0.00.3-alpha
 //!   REMARKS:      FIXED-WIDTH FLAT-FILE LEDGER (`ledger.dat`),
 //!                 IGNORE LIST (`ignore.dat`), AND 30-HOUR TTL ENGINE.
 //!
@@ -401,6 +401,9 @@ impl Ledger {
     pub fn is_protected(&self, path: &Path, identifier: &str, home: &Path) -> bool {
         let path_str = path.to_string_lossy();
         let path_lower = path_str.to_ascii_lowercase();
+        let canon_path_lower = fs::canonicalize(path)
+            .ok()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase());
         let id_lower = identifier.to_ascii_lowercase();
         let file_name_lower = path
             .file_name()
@@ -410,11 +413,15 @@ impl Ledger {
         for target in self.protected.keys().chain(self.external_ignores.iter()) {
             let expanded = expand_tilde(target, home);
             let target_lower = expanded.to_ascii_lowercase();
+            let canon_match = canon_path_lower.as_deref().is_some_and(|cp| {
+                cp == target_lower || cp.starts_with(&format!("{target_lower}/"))
+            });
             if target_lower == path_lower
                 || target_lower == id_lower
                 || target_lower == file_name_lower
                 || path_lower.starts_with(&format!("{target_lower}/"))
                 || id_lower.starts_with(&format!("{target_lower}."))
+                || canon_match
             {
                 return true;
             }
