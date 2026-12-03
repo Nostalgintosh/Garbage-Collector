@@ -54,3 +54,7 @@ tgc purge --execute
 ```
 
 See [SPEC.md](SPEC.md) for the full technical specification.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
