@@ -7,7 +7,7 @@
 </p>
 
 > **SOURCE CODE DISCLOSURE NOTICE:**  
-> You **CAN** use, modify, and integrate this code into private or commercial projects **without showing your source code**, as long as you keep the original copyright and license notices.
+> TGC is available under your choice of MIT or Apache 2.0. Both permit private and commercial use and closed-source distribution, subject to the terms of the chosen license.
 
 # BRIEF — Baseline Rights, Intent, & Explanation File
 **Spec Version:** BRIEF-1.0  
@@ -33,7 +33,7 @@ Both available tracks are **permissive**—there is no copyleft or source-code d
 ### 🔒 Can Be Made Proprietary (Permissive Tracks: `MIT`, `Apache-2.0`)
 - You **can** use, modify, and integrate this code into closed-source, private, or commercial products.
 - You **do not** have to release or share your own source code.
-- **Your obligation:** Keep the original copyright and license notices (and document modified files + preserve `NOTICE` if using Apache 2.0).
+- Retain the notices required by the chosen license. Apache 2.0 also requires change notices on modified files when distributing and preservation of applicable upstream `NOTICE` attributions when supplied.
 
 ---
 
@@ -43,9 +43,9 @@ Both available tracks are **permissive**—there is no copyleft or source-code d
 | :--- | :--- | :--- |
 | **Commercial Use** | Permitted | Permitted |
 | **Closed-Source Distribution** | Permitted | Permitted |
-| **Explicit Patent Grant** | No (Implied at best) | **Yes** (Includes patent retaliation) |
+| **Explicit Patent Grant** | No express grant | **Yes** (Includes patent retaliation) |
 | **State Changes Required** | No | **Yes** (Document modified files) |
-| **Attribution / Notice** | Retain copyright & license | Retain copyright, license, & `NOTICE` |
+| **Attribution / Notice** | Retain copyright & license | Provide the license and retain applicable notices, including `NOTICE` attributions when supplied |
 | **Liability / Warranty** | None (As-Is) | None (As-Is) |
 
 ---
@@ -60,8 +60,9 @@ Both available tracks are **permissive**—there is no copyleft or source-code d
 ### Track B: Apache License 2.0
 * **Best for:** Enterprise teams requiring explicit patent protection.
 * **What you must actually do:**
-  1. Preserve the `LICENSE` and any `NOTICE` text file in distributions.
-  2. Add prominent notices to any files you modify, stating that you changed them.
+  1. Give recipients a copy of Apache 2.0 and retain applicable copyright, patent, trademark, and attribution notices in distributed derivative source.
+  2. When distributing modified files, mark them prominently as changed.
+  3. If the work includes a `NOTICE` file, carry forward its applicable attributions in one of the locations allowed by Section 4(d).
 * **Watch out for:** The patent termination clause—if you sue any entity alleging this project infringes a patent, your patent licenses under Apache 2.0 for this project terminate as of the date that lawsuit is filed.
 * **What you do NOT get:** Trademark rights (Section 6); the project's name and marks are not licensed.
 
@@ -89,4 +90,14 @@ Reviewed by / date:     ____________________________
 
 * **Earlier releases:** Versions published before this file was added were released under Apache-2.0 alone. Copies of those versions remain available under the terms they were released with.
 * **Previous `LICENSE` file:** The earlier root `LICENSE` contained a reworded copy of the Apache License (Sections 4, 7 and 9 differed from the official text). It has been replaced by the official, unmodified text in `licenses/APACHE-2.0.txt`.
-* **Third-party code:** None. `tgc` uses only the Rust standard library (no external crates).
+* **Dependencies:** Cargo declares no external crates. TGC uses Rust's standard library and invokes platform tools or optional user-installed tools as separate processes.
+* **Copyleft status:** The project's license expression is `MIT OR Apache-2.0`. Businesses can use TGC internally or distribute it in a closed-source product under either track, subject to that track's terms. The reviewed patch introduced no GPL or other copyleft code.
+
+## 7. License and Provenance Review
+
+### Unreleased after y2026.1 SV v0.1.0
+
+- Reviewed the signed installer, sweep skip reporting, mounted backup verification, and restore-manifest changes through commit `b4ddf8e`.
+- The skip-reporting behavior was informed by an MIT-licensed project. The implementation uses TGC's existing Rust diagnostics and imports no upstream source. [Sweep](https://github.com/Alyetama/Sweep)
+- AppCleaner, Mole, and Pearcleaner were feature comparisons. No code or assets from those projects entered the patch. [AppCleaner](https://github.com/popyapp/app_cleaner) · [Mole license](https://github.com/tw93/Mole/blob/main/LICENSE) · [Pearcleaner license](https://github.com/alienator88/Pearcleaner#license)
+- The repository license and Cargo metadata agree on both tracks. The license summary was checked against the published texts. [MIT](https://opensource.org/license/mit) · [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0)
