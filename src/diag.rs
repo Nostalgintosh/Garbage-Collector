@@ -35,6 +35,7 @@ pub struct SysprintSummary {
     pub targets_scanned: usize, // PIC 9(08)
     pub orphans_tracked: usize, // PIC 9(08)
     pub items_swept: usize,     // PIC 9(08)
+    pub reclaimable_bytes: u64, // PIC 9(15)
     pub final_rc: u8,           // PIC 9(02) — 00, 04, 08, 12
 }
 
@@ -171,11 +172,13 @@ impl Printer {
             _ => self.red_bold(&format!("{rc_text:>26}")),
         };
 
+        let space_text = format_bytes(s.reclaimable_bytes);
         let border = "+------------------------------------------+----------------------------+";
         format!(
             "\n{border}\n\
              | {:<40} | {:>26} |\n\
              {border}\n\
+             | {:<40} | {:>26} |\n\
              | {:<40} | {:>26} |\n\
              | {:<40} | {:>26} |\n\
              | {:<40} | {:>26} |\n\
@@ -192,6 +195,8 @@ impl Printer {
             s.orphans_tracked,
             "ITEMS SWEPT",
             s.items_swept,
+            "RECLAIMABLE SPACE",
+            space_text,
             "FINAL CONDITION CODE (RC)",
         )
     }
@@ -330,12 +335,15 @@ mod tests {
             targets_scanned: 842,
             orphans_tracked: 12,
             items_swept: 3,
+            reclaimable_bytes: 5 * 1024 * 1024,
             final_rc: 4,
         });
         assert!(table.contains("ROOTS INDEXED"));
         assert!(table.contains("TARGETS SCANNED"));
         assert!(table.contains("ORPHANS TRACKED"));
         assert!(table.contains("ITEMS SWEPT"));
+        assert!(table.contains("RECLAIMABLE SPACE"));
+        assert!(table.contains("5.0 MB"));
         assert!(table.contains("FINAL CONDITION CODE (RC)"));
         assert!(table.contains("2291"));
         assert!(table.contains("04"));

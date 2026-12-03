@@ -6,7 +6,7 @@
 //!   REMARKS:      THE GARBAGE COLLECTOR (TGC) — MACOS EDITION.
 //!                 TREATS ~/Library METADATA LIKE RUST OWNERSHIP WITH A
 //!                 30-HOUR DROP DELAY, REVERSIBLE `~/.tgc_trash` STAGING,
-//!                 CIRCUIT BREAKERS, AND JCL-STYLE RUST BATCH JOBS.
+//!                 `TGC-GUARD` CIRCUIT BREAKERS, AND JCL-STYLE RUST JOBS.
 //!
 //! ENVIRONMENT DIVISION.
 //!   CONFIGURATION SECTION.
@@ -24,18 +24,20 @@
 //!      05 RC-OK           PIC 9(02) VALUE 00.  (* CLEAN RUN                 *)
 //!      05 RC-WARNING      PIC 9(02) VALUE 04.  (* ORPHANS / IN-USE SKIPPED  *)
 //!      05 RC-PARTIAL-ERR  PIC 9(02) VALUE 08.  (* PERMISSION/PLIST ERROR    *)
-//!      05 RC-SEVERE-ERR   PIC 9(02) VALUE 12.  (* CIRCUIT BREAKER / CORRUPT *)
+//!      05 RC-SEVERE-ERR   PIC 9(02) VALUE 12.  (* TGC-GUARD / LEDGER ABEND  *)
 //!
 //! PROCEDURE DIVISION.
 //!   step_1000_index_roots()
+//!   guard::step_1900_verify_root_floor()
 //!   step_2000_scan_library()
 //!   step_3000_update_ledger()
-//!   step_4000_sweep_expired()
+//!   step_4000_sweep_expired() -> guard::step_4100 / step_4200
 //!   step_9000_emit_sysprint()
 //! ======================================================================
 
 mod cli;
 mod diag;
+mod guard;
 mod jcl;
 mod ledger;
 mod roots;
@@ -50,12 +52,9 @@ use cli::{Command, VERSION};
 use diag::{format_bytes, format_duration, shorten_home, Diagnostic, Printer, SysprintSummary};
 use jcl::{Cond, Dd, Disp, Job, Step, RC_OK, RC_PARTIAL_ERR, RC_SEVERE_ERR, RC_WARNING};
 use ledger::{now_epoch_secs, FileDescriptors, Ledger, ReconcileReport, DROP_TTL_SECS};
-use roots::{OwnerIndex, MIN_ACTIVE_APP_BUNDLES};
+use roots::OwnerIndex;
 use scanner::ScanSummary;
-use sweeper::{
-    PurgeOptions, SweepOptions, SweepReport, MAX_SWEEP_BYTES, MAX_SWEEP_ITEMS,
-    TRASH_PURGE_TTL_SECS,
-};
+use sweeper::{PurgeOptions, SweepOptions, SweepReport, TRASH_PURGE_TTL_SECS};
 
 // ======================================================================
 // DATA DIVISION — WORKING-STORAGE SECTION
@@ -194,6 +193,15 @@ fn submit_check_job(
             .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
         )
         .step(
+            Step::exec("STEP1900", "TGC-GUARD", |s: &mut JobState| {
+                match guard::step_1900_verify_root_floor(s.owners.app_bundle_count) {
+                    Ok(()) => RC_OK,
+                    Err(rc) => rc,
+                }
+            })
+            .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
+        )
+        .step(
             Step::exec("STEP2000", "TGC-SCAN", |s: &mut JobState| {
                 step_2000_scan_library(s, verbose, printer)
             })
@@ -266,6 +274,18 @@ fn submit_sweep_job(
                     return RC_OK;
                 }
                 step_1000_index_roots(s, verbose, printer)
+            })
+            .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
+        )
+        .step(
+            Step::exec("STEP1900", "TGC-GUARD", |s: &mut JobState| {
+                if s.ledger.quarantined.is_empty() {
+                    return RC_OK;
+                }
+                match guard::step_1900_verify_root_floor(s.owners.app_bundle_count) {
+                    Ok(()) => RC_OK,
+                    Err(rc) => rc,
+                }
             })
             .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
         )
@@ -407,26 +427,11 @@ fn step_0000_load_ledger(state: &mut JobState, printer: &Printer) -> u8 {
     RC_OK
 }
 
-/// `step_1000_index_roots()` — Indexes active `.app` bundles (depth 3) and `$PATH` CLI owners.
-/// Enforces the Zero-Root Abort circuit breaker (`RC = 12`) if fewer than 10 `.app` bundles are found.
+/// `step_1000_index_roots()` — Indexes active `.app` bundles (depth 3, `d_type` pruned) and `$PATH` CLI owners.
 fn step_1000_index_roots(state: &mut JobState, verbose: bool, printer: &Printer) -> u8 {
     printer.status("Indexing", "macOS .app bundles (depth 3) and $PATH owners");
     state.owners = OwnerIndex::build(&state.home);
     state.sysprint.roots_indexed = state.owners.total_roots();
-
-    // Circuit Breaker: Zero-Root Abort (`RC = 12`)
-    if state.owners.app_bundle_count < MIN_ACTIVE_APP_BUNDLES {
-        printer.emit(
-            &Diagnostic::error(format!(
-                "circuit breaker tripped: only {} active .app bundle(s) indexed (minimum required: {MIN_ACTIVE_APP_BUNDLES})",
-                state.owners.app_bundle_count
-            ))
-            .code("E0112")
-            .note("aborting batch job to prevent false-positive sweeps from an unmounted volume or permissions glitch")
-            .help("verify `/Applications` and `/System/Applications` are mounted and readable"),
-        );
-        return RC_SEVERE_ERR;
-    }
 
     if !state.owners.partial_errors.is_empty() {
         if verbose {
@@ -571,6 +576,8 @@ fn step_3000_update_ledger(
         }
     }
 
+    state.sysprint.reclaimable_bytes = total_bytes;
+
     if state.scan.dangling.len() > max_display {
         let omitted = state.scan.dangling.len() - max_display;
         printer.emit(
@@ -599,7 +606,11 @@ fn step_3000_update_ledger(
                 format_bytes(total_bytes),
                 state.reconcile.newly_quarantined.len(),
                 expired_count,
-                if write_ledger { "" } else { " [dry-run: ledger not written]" }
+                if write_ledger {
+                    ""
+                } else {
+                    " [dry-run: ledger not written]"
+                }
             ),
         );
         if expired_count > 0 {
@@ -614,9 +625,8 @@ fn step_3000_update_ledger(
     }
 }
 
-/// `step_4000_sweep_expired()` — Stages expired references into `~/.tgc_trash/<ts>/`
-/// with `manifest.dat` (or previews in dry-run), enforcing `lsof` open-handle checks,
-/// Max Sweep Cap (15 items / 2 GiB), and Canonical Path Lock.
+/// `step_4000_sweep_expired()` — Runs `TGC-GUARD` (`step_4100` + `step_4200`),
+/// checks `lsof`, and stages expired references into `~/.tgc_trash/<ts>/`.
 fn step_4000_sweep_expired(
     state: &mut JobState,
     opts: SweepOptions,
@@ -635,7 +645,7 @@ fn step_4000_sweep_expired(
     printer.status(
         "Sweeping",
         &format!(
-            "mode={mode_label}{} (checking lsof handles, canonical lock, and sweep cap)",
+            "mode={mode_label}{} (TGC-GUARD cap/lock + lsof open-handle checks)",
             if opts.force { ", force=true" } else { "" }
         ),
     );
@@ -651,7 +661,8 @@ fn step_4000_sweep_expired(
         opts,
     );
 
-    // Report any active handles skipped via lsof
+    state.sysprint.reclaimable_bytes = state.sweep.bytes_reclaimed;
+
     for entry in &state.sweep.skipped_in_use {
         printer.emit(
             &Diagnostic::warning("skipped item with open file handles (`lsof` active)")
@@ -661,30 +672,9 @@ fn step_4000_sweep_expired(
         );
     }
 
-    // Circuit Breaker: Max Sweep Cap exceeded
-    if let Some(cap) = &state.sweep.cap_exceeded {
-        let cap_msg = format!(
-            "sweep safety cap exceeded: {} item(s) totaling {} (limit: {MAX_SWEEP_ITEMS} items or {})",
-            cap.item_count,
-            format_bytes(cap.total_bytes),
-            format_bytes(MAX_SWEEP_BYTES),
-        );
-        if opts.execute {
-            printer.emit(
-                &Diagnostic::error(cap_msg)
-                    .code("E0212")
-                    .note("refused to stage files to prevent high-blast-radius deletion")
-                    .help("audit targets with `tgc sweep` and pass `tgc sweep --execute --force` only after review"),
-            );
-            state.sysprint.orphans_tracked = state.ledger.quarantined.len();
-            return RC_SEVERE_ERR;
-        } else {
-            printer.emit(
-                &Diagnostic::warning(cap_msg)
-                    .code("W0212")
-                    .help("running with `--execute` will abort unless `--force` is also supplied"),
-            );
-        }
+    if let Some(rc) = state.sweep.guard_abort_rc {
+        state.sysprint.orphans_tracked = state.ledger.quarantined.len();
+        return rc;
     }
 
     let mut step_rc = RC_OK;
@@ -812,6 +802,7 @@ fn step_5000_report_status(state: &mut JobState, verbose: bool, printer: &Printe
     }
 
     state.sysprint.orphans_tracked = state.ledger.quarantined.len();
+    state.sysprint.reclaimable_bytes = total_bytes;
 
     printer.status("FD LEDGER", &shorten_home(&state.fds.ledger_file, &state.home));
     printer.status("FD IGNORE", &shorten_home(&state.fds.ignore_file, &state.home));
@@ -838,11 +829,7 @@ fn step_5000_report_status(state: &mut JobState, verbose: bool, printer: &Printe
 
     if !state.ledger.protected.is_empty() {
         for entry in state.ledger.protected.values() {
-            println!(
-                "  [{}]  {}",
-                printer.green_bold("P"),
-                entry.identifier
-            );
+            println!("  [{}]  {}", printer.green_bold("P"), entry.identifier);
         }
     }
 
@@ -1022,6 +1009,11 @@ fn step_8000_purge_trash(state: &mut JobState, opts: PurgeOptions, printer: &Pri
     );
 
     let report = sweeper::purge_trash(&state.fds.trash_dir, &state.fds.audit_file, state.now, opts);
+    state.sysprint.reclaimable_bytes = report.bytes_freed;
+
+    if let Some(rc) = report.guard_abort_rc {
+        return rc;
+    }
 
     if opts.execute {
         state.sysprint.items_swept = report.purged_items;

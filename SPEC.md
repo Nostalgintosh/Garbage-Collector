@@ -28,6 +28,7 @@ tgc/
     ├── main.rs        # Entry point, JCL-style Rust job decks & numbered steps
     ├── cli.rs         # Zero-dependency std::env::args parser
     ├── diag.rs        # rustc-style diagnostics & SYSPRINT summary table
+    ├── guard.rs       # TGC-GUARD circuit breakers (step_1900, step_4100, step_4200)
     ├── jcl.rs         # JCL-style Rust batch engine (Job, Dd, Disp, Step, Cond)
     ├── ledger.rs      # Fixed-width ledger.dat, ignore.dat & 30-hour TTL math
     ├── roots.rs       # Depth-3 macOS .app bundle, vendor & $PATH owner indexer
@@ -82,4 +83,4 @@ tgc/
 * **`RC = 12`** — Severe error; circuit breaker tripped (`< 10` apps or sweep cap exceeded), `ledger.dat` corruption, or failed atomic write.
 
 ### `SYSPRINT` Job Summary
-Every invocation prints a tabular `SYSPRINT` summary to `stdout`: `ROOTS INDEXED`, `TARGETS SCANNED`, `ORPHANS TRACKED`, `ITEMS SWEPT`, and `FINAL CONDITION CODE (RC)`.
+Every invocation prints a tabular `SYSPRINT` summary to `stdout`: `ROOTS INDEXED`, `TARGETS SCANNED`, `ORPHANS TRACKED`, `ITEMS SWEPT`, `RECLAIMABLE SPACE`, and `FINAL CONDITION CODE (RC)`.

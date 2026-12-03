@@ -9,11 +9,11 @@
 ## Highlights
 - **Zero External Crates:** Pure Rust `std` only (~440 KB stripped release binary; ceiling: 2.88 MB).
 - **Nested App & Vendor Indexing:** Recursively scans `/Applications` up to depth 3 (catching suites like `/Applications/Autodesk/maya2027/Maya.app`), indexes vendor names from `CFBundleIdentifier` and vendor folders, and protects Apple/macOS system paths (`com.apple.*`, `group.com.apple.*`, `CloudDocs`, `MobileSync`, `LaunchServices`, `Application Support/tgc`).
-- **Circuit Breakers & Safety Locks:**
-  - **Zero-Root Abort (`RC = 12`):** Aborts immediately if fewer than 10 active `.app` bundles are indexed.
-  - **Max Sweep Cap (`RC = 12`):** Refuses to sweep more than **15 items** or **2 GiB** in one run without `--force`.
+- **Circuit Breakers & Safety Locks ([`src/guard.rs`](src/guard.rs) / `TGC-GUARD`):**
+  - **Zero-Root Abort (`step_1900_verify_root_floor`, `RC = 12`):** Aborts immediately if fewer than 10 active `.app` bundles are indexed.
+  - **Max Sweep Cap (`step_4100_check_sweep_cap`, `RC = 12`):** Refuses to sweep more than **15 items** or **2 GiB** in one run without `--force`, and feeds live reclaimable bytes into `SYSPRINT`.
   - **Open-Handle Guard (`lsof`):** Skips paths with active file handles (`RC = 04`).
-  - **Canonical Path Lock:** Verifies `std::fs::canonicalize()` stays strictly inside `$HOME/Library/` (or `~/.tgc_trash/` for purge) and rejects symlinks.
+  - **Canonical Path Lock (`step_4200_canonical_path_lock`, `RC = 12`):** Rejects symlinks before canonicalization, blocks `tgc`'s own state dir, and asserts strict containment inside `$HOME/Library/` (and `~/.tgc_trash/` for purge).
 - **Reversible Two-Tier Deletion:**
   - `tgc sweep --execute` moves expired items into `~/.tgc_trash/<timestamp>/` with a `manifest.dat`.
   - `tgc restore <path-or-id>` moves an item back to its original path and automatically marks it `[P]` (Protected).

@@ -3,8 +3,8 @@
 //!   PROGRAM-ID:   TGC-SWEEPER
 //!   VERSION:      y2026.1 SV v0.00.1-alpha
 //!   REMARKS:      REVERSIBLE TRASH STAGING (`~/.tgc_trash`), RESTORE,
-//!                 TWO-TIER 7-DAY PURGE, LSOF OPEN-HANDLE CHECKS,
-//!                 MAX SWEEP CIRCUIT BREAKERS, AND CANONICAL PATH LOCK.
+//!                 TWO-TIER 7-DAY PURGE, LSOF OPEN-HANDLE CHECKS, AND
+//!                 TGC-GUARD CIRCUIT BREAKER ENFORCEMENT.
 //!
 //! ENVIRONMENT DIVISION.
 //!   INPUT-OUTPUT SECTION.
@@ -14,10 +14,8 @@
 //!       SELECT AUDIT-FILE  ASSIGN TO "~/Library/Application Support/tgc/audit.log".
 //!
 //! DATA DIVISION (WORKING-STORAGE).
-//!   01 WS-SAFETY-CAPS.
-//!      05 MAX-SWEEP-ITEMS     PIC 9(02) VALUE 15.
-//!      05 MAX-SWEEP-BYTES     PIC 9(10) VALUE 2147483648.  (* 2 GiB *)
-//!      05 TRASH-PURGE-TTL     PIC 9(06) VALUE 604800.      (* 7 DAYS *)
+//!   01 WS-RETENTION.
+//!      05 TRASH-PURGE-TTL     PIC 9(06) VALUE 604800.  (* 7 DAYS *)
 //!   01 MANIFEST-RECORD.
 //!      05 TRASHED-EPOCH       PIC 9(10).
 //!      05 SIZE-BYTES          PIC 9(15).
@@ -26,11 +24,11 @@
 //!      05 ORIGINAL-PATH       PIC X(256).
 //!
 //! PROCEDURE DIVISION.
-//!   1000-SWEEP-TO-TRASH.
-//!   2000-VERIFY-CANONICAL-LOCK.
+//!   1000-SWEEP-TO-TRASH (CALLS `guard::step_4100_check_sweep_cap` + `step_4200_canonical_path_lock`).
+//!   2000-VERIFY-LEXICAL-BOUNDARY.
 //!   3000-CHECK-OPEN-HANDLES.
 //!   4000-RESTORE-FROM-TRASH.
-//!   5000-PURGE-EXPIRED-TRASH.
+//!   5000-PURGE-EXPIRED-TRASH (CALLS `guard::step_4210_canonical_trash_lock`).
 //!   6000-WRITE-AUDIT-RECORD.
 //! ======================================================================
 
@@ -39,14 +37,11 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use crate::guard;
 use crate::ledger::{Ledger, LedgerRecord};
 use crate::roots::OwnerIndex;
 use crate::scanner::{is_safelisted, SCAN_CATEGORIES};
 
-/// Max items allowed per single sweep without `--force`.
-pub const MAX_SWEEP_ITEMS: usize = 15;
-/// Max bytes allowed per single sweep without `--force` (2 GiB).
-pub const MAX_SWEEP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Additional 7-day retention inside `~/.tgc_trash/` before permanent purge (`604_800` s).
 pub const TRASH_PURGE_TTL_SECS: u64 = 7 * 24 * 3600;
 
@@ -65,12 +60,6 @@ pub struct PurgeOptions {
     pub force: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SweepCapExceeded {
-    pub item_count: usize,
-    pub total_bytes: u64,
-}
-
 #[derive(Default, Debug)]
 pub struct SweepReport {
     pub dry_run: bool,
@@ -78,7 +67,7 @@ pub struct SweepReport {
     pub skipped_ttl: Vec<LedgerRecord>,
     pub skipped_in_use: Vec<LedgerRecord>,
     pub skipped_safety: Vec<(LedgerRecord, String)>,
-    pub cap_exceeded: Option<SweepCapExceeded>,
+    pub guard_abort_rc: Option<u8>,
     pub errors: Vec<(PathBuf, String)>,
     pub bytes_reclaimed: u64,
     pub trash_batch_dir: Option<PathBuf>,
@@ -143,12 +132,13 @@ pub struct PurgeReport {
     pub purged_items: usize,
     pub skipped_retention: usize,
     pub bytes_freed: u64,
+    pub guard_abort_rc: Option<u8>,
     pub errors: Vec<(PathBuf, String)>,
 }
 
 /// 1000-SWEEP-TO-TRASH
 /// Moves expired dangling references into reversible `~/.tgc_trash/<timestamp>/`
-/// with a `manifest.dat` record instead of calling `rm -rf`.
+/// with a `manifest.dat` record, gated by `TGC-GUARD` (`step_4100` + `step_4200`).
 pub fn sweep(
     ledger: &mut Ledger,
     owners: &OwnerIndex,
@@ -174,7 +164,7 @@ pub fn sweep(
             continue;
         }
 
-        // 2. Canonical Path Lock + lexical boundary + safelist verification
+        // 2. Lexical boundary & immutable safelist check
         if let Err(reason) = verify_safe_target(&entry.path, home) {
             log_audit(
                 audit_file,
@@ -248,34 +238,27 @@ pub fn sweep(
         eligible.push(entry);
     }
 
-    // 6. Circuit Breaker: Max Sweep Cap (15 items OR 2 GiB unless --force)
-    let eligible_count = eligible.len();
-    let eligible_bytes: u64 = eligible
-        .iter()
-        .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
-
-    if !opts.force && (eligible_count > MAX_SWEEP_ITEMS || eligible_bytes > MAX_SWEEP_BYTES) {
-        report.cap_exceeded = Some(SweepCapExceeded {
-            item_count: eligible_count,
-            total_bytes: eligible_bytes,
-        });
-        if opts.execute {
+    // 6. TGC-GUARD STEP 4100: MAX SWEEP CAP (halts with RC=12 before any disk mutation)
+    let eligible_paths: Vec<PathBuf> = eligible.iter().map(|e| e.path.clone()).collect();
+    let reclaimable_bytes = match guard::step_4100_check_sweep_cap(&eligible_paths, opts.force) {
+        Ok(bytes) => bytes,
+        Err(rc) => {
             log_audit(
                 audit_file,
                 now,
-                true,
+                opts.execute,
                 "CAP_ABORT",
-                eligible_bytes,
+                0,
                 trash_dir,
-                &format!(
-                    "sweep cap exceeded ({eligible_count} items / {eligible_bytes} bytes; max {MAX_SWEEP_ITEMS} items / {MAX_SWEEP_BYTES} bytes)"
-                ),
+                "TGC-GUARD step_4100_check_sweep_cap returned RC=12",
             );
+            report.guard_abort_rc = Some(rc);
             return report;
         }
-    }
+    };
+    report.bytes_reclaimed = reclaimable_bytes;
 
-    // 7. Dry-run preview
+    // 7. Dry-run preview (no files touched)
     if !opts.execute {
         for entry in eligible {
             log_audit(
@@ -287,19 +270,36 @@ pub fn sweep(
                 &entry.path,
                 "dry-run",
             );
-            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(entry.size_bytes);
             report.staged.push(entry);
         }
         return report;
     }
 
-    // 8. Execute mode: reversible move to `~/.tgc_trash/<timestamp>/` + `manifest.dat`
+    // 8. Execute mode: lock each target with STEP 4200, then move to `~/.tgc_trash/<ts>/`
     let batch_dir = trash_dir.join(format!("{now}"));
     let mut batch_created = false;
     let mut manifest_records: Vec<ManifestRecord> = Vec::new();
     let mut moved_paths: Vec<PathBuf> = stale_missing;
 
     for entry in eligible {
+        // TGC-GUARD STEP 4200: CANONICAL PATH LOCK immediately before touching path on disk
+        let locked_path = match guard::step_4200_canonical_path_lock(&entry.path, home) {
+            Ok(p) => p,
+            Err(rc) => {
+                log_audit(
+                    audit_file,
+                    now,
+                    true,
+                    "LOCK_ABORT",
+                    entry.size_bytes,
+                    &entry.path,
+                    "TGC-GUARD step_4200_canonical_path_lock returned RC=12",
+                );
+                report.guard_abort_rc = Some(rc);
+                break;
+            }
+        };
+
         if !batch_created {
             if let Err(err) = fs::create_dir_all(&batch_dir) {
                 let msg = format!("failed to create trash batch dir: {err}");
@@ -309,21 +309,23 @@ pub fn sweep(
                     true,
                     "ERROR",
                     entry.size_bytes,
-                    &entry.path,
+                    &locked_path,
                     &msg,
                 );
-                report.errors.push((entry.path.clone(), msg));
+                report.errors.push((locked_path, msg));
                 continue;
             }
             batch_created = true;
             report.trash_batch_dir = Some(batch_dir.clone());
         }
 
-        match move_to_trash(&entry.path, &batch_dir) {
+        let live_bytes = guard::dir_size_bytes(&locked_path);
+
+        match move_to_trash(&locked_path, &batch_dir) {
             Ok(staged_name) => {
                 manifest_records.push(ManifestRecord {
                     trashed_epoch: now,
-                    size_bytes: entry.size_bytes,
+                    size_bytes: live_bytes,
                     identifier: entry.identifier.clone(),
                     staged_name,
                     original_path: entry.path.clone(),
@@ -333,11 +335,10 @@ pub fn sweep(
                     now,
                     true,
                     "TRASHED",
-                    entry.size_bytes,
+                    live_bytes,
                     &entry.path,
                     &format!("staged in {}", batch_dir.display()),
                 );
-                report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(entry.size_bytes);
                 moved_paths.push(entry.path.clone());
                 report.staged.push(entry);
             }
@@ -348,7 +349,7 @@ pub fn sweep(
                     now,
                     true,
                     "ERROR",
-                    entry.size_bytes,
+                    live_bytes,
                     &entry.path,
                     &msg,
                 );
@@ -374,9 +375,9 @@ pub fn sweep(
     report
 }
 
-/// 2000-VERIFY-CANONICAL-LOCK
-/// Verifies lexical boundary, rejects symlinks, and resolves `std::fs::canonicalize`
-/// to assert the real target strictly resides inside `$HOME/Library/<category>/<entry>`.
+/// 2000-VERIFY-LEXICAL-BOUNDARY
+/// Verifies lexical depth (`~/Library/<category>/<entry>`) and built-in safelist.
+/// Symlink & canonical jail enforcement runs via `guard::step_4200_canonical_path_lock()`.
 pub fn verify_safe_target(path: &Path, home: &Path) -> Result<(), String> {
     let library_root = home.join("Library");
     let rel = path
@@ -403,47 +404,6 @@ pub fn verify_safe_target(path: &Path, home: &Path) -> Result<(), String> {
         return Err(format!("`{entry_name}` is protected by the built-in safelist"));
     }
 
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err("canonical lock: refusing to touch symbolic link".to_string());
-        }
-
-        // Canonical Path Lock: resolve symlinks in parent chain and assert target
-        // stays strictly inside canonicalized `$HOME/Library/`.
-        let canon_lib = fs::canonicalize(&library_root)
-            .map_err(|e| format!("canonical lock failed on ~/Library: {e}"))?;
-        let canon_target = fs::canonicalize(path)
-            .map_err(|e| format!("canonical lock failed on target: {e}"))?;
-
-        if !canon_target.starts_with(&canon_lib) {
-            return Err("canonical lock violation: resolved path escapes ~/Library/".to_string());
-        }
-        let canon_rel = canon_target
-            .strip_prefix(&canon_lib)
-            .map_err(|_| "canonical lock violation: strip_prefix failed".to_string())?;
-        if canon_rel.components().count() != 2 {
-            return Err("canonical lock violation: resolved depth != 2 inside ~/Library/".to_string());
-        }
-    }
-
-    Ok(())
-}
-
-/// Canonical Path Lock for permanent deletion inside `~/.tgc_trash/`.
-fn verify_safe_trash_target(path: &Path, trash_dir: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("cannot inspect trash entry: {e}"))?;
-    if meta.file_type().is_symlink() {
-        return Err("canonical lock: refusing to purge symbolic link".to_string());
-    }
-    let canon_trash = fs::canonicalize(trash_dir)
-        .map_err(|e| format!("canonical lock failed on trash dir: {e}"))?;
-    let canon_target = fs::canonicalize(path)
-        .map_err(|e| format!("canonical lock failed on trash entry: {e}"))?;
-
-    if !canon_target.starts_with(&canon_trash) || canon_target == canon_trash {
-        return Err("canonical lock violation: target escapes ~/.tgc_trash/".to_string());
-    }
     Ok(())
 }
 
@@ -467,7 +427,6 @@ pub fn has_open_handles(path: &Path) -> bool {
     }
 }
 
-/// Moves a target into `~/.tgc_trash/<timestamp>/<staged_name>` atomically.
 fn move_to_trash(target: &Path, batch_dir: &Path) -> io::Result<String> {
     let file_name = target
         .file_name()
@@ -544,7 +503,6 @@ pub fn restore_from_trash(
     };
     let q_lower = expanded_query.to_ascii_lowercase();
 
-    // Sort timestamp batches descending (most recent first)
     let mut batches: Vec<PathBuf> = fs::read_dir(trash_dir)
         .map_err(|e| format!("failed to read trash dir: {e}"))?
         .flatten()
@@ -602,7 +560,6 @@ pub fn restore_from_trash(
         fs::rename(&staged_path, &rec.original_path)
             .map_err(|e| format!("failed to move item back to original path: {e}"))?;
 
-        // Update or clean up manifest.dat and empty batch dir
         if records.is_empty() {
             let _ = fs::remove_file(&manifest_path);
             let _ = fs::remove_dir(&batch_dir);
@@ -610,7 +567,6 @@ pub fn restore_from_trash(
             let _ = write_manifest(&manifest_path, &records);
         }
 
-        // Automatically mark restored path as `P` (Protected) in ledger.dat
         ledger.protect(
             rec.original_path.to_string_lossy().into_owned(),
             now,
@@ -641,8 +597,8 @@ pub fn restore_from_trash(
 }
 
 /// 5000-PURGE-EXPIRED-TRASH
-/// Two-tier purge: permanently removes `~/.tgc_trash/<timestamp>/` batches older than
-/// 7 days (`604_800` s), or immediately when `--force` is passed.
+/// Permanently deletes `~/.tgc_trash/<timestamp>/` batches older than 7 days (`604_800` s),
+/// protected by `guard::step_4210_canonical_trash_lock`.
 pub fn purge_trash(
     trash_dir: &Path,
     audit_file: &Path,
@@ -711,13 +667,16 @@ pub fn purge_trash(
             continue;
         }
 
-        // Canonical Path Lock before calling remove_dir_all
-        if let Err(reason) = verify_safe_trash_target(&batch_dir, trash_dir) {
-            report.errors.push((batch_dir, reason));
-            continue;
-        }
+        // TGC-GUARD STEP 4210: CANONICAL TRASH LOCK before calling remove_dir_all
+        let locked_batch = match guard::step_4210_canonical_trash_lock(&batch_dir, trash_dir) {
+            Ok(p) => p,
+            Err(rc) => {
+                report.guard_abort_rc = Some(rc);
+                break;
+            }
+        };
 
-        match fs::remove_dir_all(&batch_dir) {
+        match fs::remove_dir_all(&locked_batch) {
             Ok(()) => {
                 log_audit(
                     audit_file,
@@ -725,7 +684,7 @@ pub fn purge_trash(
                     true,
                     "PURGED",
                     batch_bytes,
-                    &batch_dir,
+                    &locked_batch,
                     "7-day-trash-purged",
                 );
                 report.purged_items += item_count;
@@ -733,8 +692,8 @@ pub fn purge_trash(
             }
             Err(err) => {
                 let msg = format!("failed to purge trash batch: {err}");
-                log_audit(audit_file, now, true, "ERROR", batch_bytes, &batch_dir, &msg);
-                report.errors.push((batch_dir, msg));
+                log_audit(audit_file, now, true, "ERROR", batch_bytes, &locked_batch, &msg);
+                report.errors.push((locked_batch, msg));
             }
         }
     }
@@ -809,6 +768,7 @@ fn unescape_field(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::{MAX_SWEEP_ITEMS, RC_SEVERE};
     use crate::ledger::{FileDescriptors, DROP_TTL_SECS};
 
     #[test]
@@ -842,7 +802,7 @@ mod tests {
         let fds = FileDescriptors::resolve(&base, None);
         let after_ttl = 1000 + DROP_TTL_SECS;
 
-        // 1. Dry-run never moves files
+        // 1. Dry-run never moves files and returns live reclaimable_bytes from guard
         let dry = sweep(
             &mut ledger,
             &owners,
@@ -857,7 +817,9 @@ mod tests {
             },
         );
         assert!(dry.dry_run);
+        assert_eq!(dry.guard_abort_rc, None);
         assert_eq!(dry.staged.len(), 1);
+        assert_eq!(dry.bytes_reclaimed, 256);
         assert!(cache_target.exists());
 
         // 2. Execute stages reversibly into ~/.tgc_trash/<timestamp>/ + manifest.dat
@@ -874,6 +836,7 @@ mod tests {
                 check_lsof: false,
             },
         );
+        assert_eq!(exec.guard_abort_rc, None);
         assert_eq!(exec.staged.len(), 1);
         assert!(!cache_target.exists());
         assert!(fds.trash_dir.join(format!("{after_ttl}/manifest.dat")).exists());
@@ -912,7 +875,6 @@ mod tests {
             },
         );
 
-        // Before 7 days -> skipped
         let early = purge_trash(
             &fds.trash_dir,
             &fds.audit_file,
@@ -925,7 +887,6 @@ mod tests {
         assert_eq!(early.purged_items, 0);
         assert_eq!(early.skipped_retention, 1);
 
-        // At 7 days -> permanently purged
         let mature = purge_trash(
             &fds.trash_dir,
             &fds.audit_file,
@@ -935,6 +896,7 @@ mod tests {
                 force: false,
             },
         );
+        assert_eq!(mature.guard_abort_rc, None);
         assert_eq!(mature.purged_items, 1);
         assert!(!fds.trash_dir.join(format!("{after_ttl}")).exists());
 
@@ -942,7 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn max_sweep_cap_circuit_breaker_aborts_without_force() {
+    fn max_sweep_cap_circuit_breaker_returns_rc_12_without_force() {
         let base = std::env::temp_dir().join(format!("tgc_cap_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
 
@@ -972,7 +934,7 @@ mod tests {
                 check_lsof: false,
             },
         );
-        assert!(report.cap_exceeded.is_some());
+        assert_eq!(report.guard_abort_rc, Some(RC_SEVERE));
         assert!(report.staged.is_empty(), "cap abort must stage 0 files");
         assert!(base.join("Library/Caches/com.ghost.app0").exists());
 

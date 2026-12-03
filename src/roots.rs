@@ -37,8 +37,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 // WORKING-STORAGE CONSTANTS
-/// Minimum active `.app` bundles required before `tgc` trusts the root index (`RC = 12` if fewer).
-pub const MIN_ACTIVE_APP_BUNDLES: usize = 10; // PIC 9(02)
 /// Maximum directory depth inside `/Applications` (catches `/Applications/Vendor/Version/App.app`).
 pub const MAX_SCAN_DEPTH: u8 = 3; // PIC 9(01)
 
