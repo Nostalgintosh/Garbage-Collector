@@ -686,11 +686,7 @@ fn step_3900_reorg_ledger(
 
 /// `step_4000_sweep_expired()` — Runs `TGC-GUARD` (`step_4100` + `step_4200`),
 /// checks `lsof`, and compacts expired references into `.tar.gz` archives via `step_4300`.
-fn step_4000_sweep_expired(
-    state: &mut JobState,
-    opts: SweepOptions,
-    printer: &Printer,
-) -> u8 {
+fn step_4000_sweep_expired(state: &mut JobState, opts: SweepOptions, printer: &Printer) -> u8 {
     if state.ledger.quarantined.is_empty() {
         printer.emit(
             &Diagnostic::info("nothing in quarantine to sweep")
