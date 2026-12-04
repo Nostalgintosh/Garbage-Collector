@@ -49,11 +49,22 @@ Builds, signs with a stable identity (identifier `com.local.tgc`), and installs 
 
 ## Terminal interface
 
-Type `tgc` in an interactive macOS terminal to open the framed menu. Use
-**↑/↓** or **k/j** to select a report, **Enter** to open it, **b** to return to
-the menu, and **q** to quit. Report views use the same scroll keys as the menu.
+Type `tgc` in an interactive macOS terminal to open the navy console menu.
+Press **1–3** to open a report directly, or use **↑/↓** or **k/j** and
+**Enter**. In a report, scroll with **↑/↓** or **k/j**, use **Page Up** and
+**Page Down** to skip a page, and press **B** to return. Press **Q** to quit. The frame follows the terminal as it resizes.
+Set `NO_COLOR=1` for a monochrome display.
 
-The menu shows ledger status, protected rules, and a dry-run Library check.
+Library Check lists every dangling reference with permissions, link count,
+owner and group, modification time, and its full path and TGC status.
+`ENTRY B` shows the filesystem metadata size. `EST. B` estimates the
+contents, including files under a directory. Ledger Status lists every
+tracked entry with the saved estimate and time remaining, plus tracked and
+ready totals. Both screens show a combined estimate for identifiers with
+multiple entries. Protected Rules includes both ledger pins and ignore-file
+rules. Size is unavailable there because the scanner skips protected
+entries. Long paths wrap and remain readable in narrow terminals. The
+three views leave the ledger and files untouched.
 Use explicit subcommands for changes to the ledger, sweep, restore, or purge.
 Bare `tgc` with redirected input or output prints the usual CLI help.
 

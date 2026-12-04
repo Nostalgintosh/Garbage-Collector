@@ -118,3 +118,11 @@ The release version update introduces no new dependencies, tools, or third-party
 - Reviewed the macOS terminal interface, interactive launch condition, and read-only command routing against the existing CLI entry point.
 - The interface uses original Rust code, the Rust standard library, and the macOS system `stty` command. It adds no external crates, bundled tools, or imported assets.
 - The governing MIT and Apache 2.0 texts and the Cargo license expression continue to apply.
+
+#### Framed console and long listings
+
+- Reviewed the display, keyboard shortcuts, and color fallback against the macOS TUI implementation at `5ea94e9`.
+- The layout and palette use original Rust code and terminal control sequences. The update adds no dependencies, bundled tools, or imported code or artwork.
+- The governing MIT and Apache 2.0 texts and Cargo license expression continue to apply.
+
+- The three listings display structured scan, ledger, and ignore-file data. Library Check uses the existing structured scan results and macOS system calls to resolve account names and format modification times. The dry run shares the CLI's ownership checks, reconciliation, and safety gates.

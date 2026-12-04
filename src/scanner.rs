@@ -46,6 +46,8 @@ pub struct DanglingRef {
     pub category: &'static str,
     pub identifier: String,
     pub size_bytes: u64,
+    #[cfg(target_os = "macos")]
+    pub metadata: fs::Metadata,
 }
 
 #[derive(Default, Debug)]
@@ -125,6 +127,8 @@ pub fn scan_library(home: &Path, owners: &OwnerIndex, ledger: &Ledger) -> ScanSu
                 category,
                 identifier,
                 size_bytes,
+                #[cfg(target_os = "macos")]
+                metadata: meta,
             });
         }
     }

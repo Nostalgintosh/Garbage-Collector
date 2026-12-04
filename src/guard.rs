@@ -21,6 +21,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::diag::Printer;
+
 // =========================================================================
 // DATA DIVISION — WORKING-STORAGE SECTION
 // =========================================================================
@@ -36,14 +38,13 @@ pub const MAX_SWEEP_BYTES: u64 = 2 * 1024 * 1024 * 1024; // PIC 9(10) - 2 GiB ca
 /// STEP 1900: ZERO-ROOT ABORT
 /// Halts the job if root indexing returns abnormally few owners
 /// (protects against permissions glitches or unmounted volumes).
-pub fn step_1900_verify_root_floor(root_count: usize) -> Result<(), u8> {
+pub fn step_1900_verify_root_floor(root_count: usize, printer: &Printer) -> Result<(), u8> {
     if root_count < MIN_ROOTS_FLOOR {
-        eprintln!(
-            "error[GC012]: root floor breach — only {} owners indexed (minimum required: {})",
-            root_count, MIN_ROOTS_FLOOR
-        );
-        eprintln!("  = note: aborting to prevent mass false-positive quarantine");
-        eprintln!("  = help: verify read permissions on /Applications and $PATH");
+        printer.emit_error_text(&format!(
+            "error[GC012]: root floor breach — only {root_count} owners indexed (minimum required: {MIN_ROOTS_FLOOR})\n{}\n{}",
+            "  = note: aborting to prevent mass false-positive quarantine",
+            "  = help: verify read permissions on /Applications and $PATH",
+        ));
         return Err(RC_SEVERE);
     }
     Ok(())
@@ -178,9 +179,10 @@ mod tests {
 
     #[test]
     fn root_floor_breach_returns_rc_12() {
-        assert_eq!(step_1900_verify_root_floor(0), Err(RC_SEVERE));
-        assert_eq!(step_1900_verify_root_floor(9), Err(RC_SEVERE));
-        assert_eq!(step_1900_verify_root_floor(10), Ok(()));
+        let printer = Printer::plain();
+        assert_eq!(step_1900_verify_root_floor(0, &printer), Err(RC_SEVERE));
+        assert_eq!(step_1900_verify_root_floor(9, &printer), Err(RC_SEVERE));
+        assert_eq!(step_1900_verify_root_floor(10, &printer), Ok(()));
     }
 
     #[test]

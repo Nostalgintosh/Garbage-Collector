@@ -15,6 +15,7 @@
 //!   3000-EMIT-SYSPRINT-SUMMARY.
 //! ======================================================================
 
+use std::cell::RefCell;
 use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -39,9 +40,10 @@ pub struct SysprintSummary {
     pub final_rc: u8,           // PIC 9(02) — 00, 04, 08, 12
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct Printer {
     color: bool,
+    diagnostics: Option<RefCell<String>>,
 }
 
 impl Printer {
@@ -50,12 +52,47 @@ impl Printer {
         let force_color = env::var_os("CLICOLOR_FORCE").is_some();
         let is_tty = io::stdout().is_terminal();
         let color = !no_color_flag && !env_no_color && (is_tty || force_color);
-        Self { color }
+        Self {
+            color,
+            diagnostics: None,
+        }
     }
 
     #[cfg(test)]
     pub fn plain() -> Self {
-        Self { color: false }
+        Self {
+            color: false,
+            diagnostics: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn capture_diagnostics() -> Self {
+        Self {
+            color: false,
+            diagnostics: Some(RefCell::default()),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn captured_diagnostics(self) -> String {
+        self.diagnostics
+            .map(RefCell::into_inner)
+            .unwrap_or_default()
+    }
+
+    pub fn is_capturing(&self) -> bool {
+        self.diagnostics.is_some()
+    }
+
+    pub fn emit_error_text(&self, message: &str) {
+        if let Some(diagnostics) = &self.diagnostics {
+            let mut diagnostics = diagnostics.borrow_mut();
+            diagnostics.push_str(message);
+            diagnostics.push('\n');
+        } else {
+            eprintln!("{message}");
+        }
     }
 
     fn style(&self, code: &str, text: &str) -> String {
@@ -95,17 +132,27 @@ impl Printer {
     }
 
     pub fn status(&self, verb: &str, detail: &str) {
+        if self.diagnostics.is_some() {
+            return;
+        }
         let padded = format!("{verb:>12}");
         println!("{} {}", self.green_bold(&padded), detail);
     }
 
     pub fn status_warn(&self, verb: &str, detail: &str) {
+        if self.diagnostics.is_some() {
+            return;
+        }
         let padded = format!("{verb:>12}");
         println!("{} {}", self.yellow_bold(&padded), detail);
     }
 
     /// 1000-EMIT-DIAGNOSTIC
     pub fn emit(&self, diag: &Diagnostic) {
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.borrow_mut().push_str(&self.render(diag));
+            return;
+        }
         let mut out: Box<dyn Write> = if diag.level == Level::Error {
             Box::new(io::stderr())
         } else {

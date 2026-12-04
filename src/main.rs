@@ -215,8 +215,21 @@ fn submit_check_job(
     verbose: bool,
     printer: &Printer,
 ) -> ExitCode {
+    state.sysprint.final_rc = run_check_job(state, write_ledger, verbose, printer, |state| {
+        step_3000_update_ledger(state, write_ledger, verbose, printer)
+    });
+    step_9000_emit_sysprint(printer, &state.sysprint)
+}
+
+fn run_check_job<'a>(
+    state: &mut JobState,
+    write_ledger: bool,
+    verbose: bool,
+    printer: &'a Printer,
+    reconcile: impl FnOnce(&mut JobState) -> u8 + 'a,
+) -> u8 {
     let ledger_disp = if write_ledger { Disp::Old } else { Disp::Shr };
-    let report = Job::new("TGCCHECK", "TGC-MAC LIBRARY OWNERSHIP CHECK")
+    Job::new("TGCCHECK", "TGC-MAC LIBRARY OWNERSHIP CHECK")
         .class('A')
         .msgclass('X')
         .dd(Dd::path("LEDGER", &state.fds.ledger_file, ledger_disp))
@@ -230,13 +243,13 @@ fn submit_check_job(
         )
         .step(
             Step::exec("STEP1000", "TGC-ROOTS", |s: &mut JobState| {
-                step_1000_index_roots(s, verbose, printer)
+                step_1000_index_roots(s, verbose || printer.is_capturing(), printer)
             })
             .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
         )
         .step(
             Step::exec("STEP1900", "TGC-GUARD", |s: &mut JobState| {
-                match guard::step_1900_verify_root_floor(s.owners.app_bundle_count) {
+                match guard::step_1900_verify_root_floor(s.owners.app_bundle_count, printer) {
                     Ok(()) => RC_OK,
                     Err(rc) => rc,
                 }
@@ -245,20 +258,16 @@ fn submit_check_job(
         )
         .step(
             Step::exec("STEP2000", "TGC-SCAN", |s: &mut JobState| {
-                step_2000_scan_library(s, verbose, printer)
+                step_2000_scan_library(s, verbose || printer.is_capturing(), printer)
             })
             .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
         )
         .step(
-            Step::exec("STEP3000", "TGC-LEDGR", |s: &mut JobState| {
-                step_3000_update_ledger(s, write_ledger, verbose, printer)
-            })
+            Step::exec("STEP3000", "TGC-LEDGR", reconcile)
             .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
         )
-        .submit(state, verbose, printer);
-
-    state.sysprint.final_rc = report.max_cc;
-    step_9000_emit_sysprint(printer, &state.sysprint)
+        .submit(state, verbose, printer)
+        .max_cc
 }
 
 /// JCL-style Rust job deck: `//TGCSTAT  JOB CLASS=A,MSGCLASS=X`
@@ -326,7 +335,7 @@ fn submit_sweep_job(
                 if s.ledger.quarantined.is_empty() {
                     return RC_OK;
                 }
-                match guard::step_1900_verify_root_floor(s.owners.app_bundle_count) {
+                match guard::step_1900_verify_root_floor(s.owners.app_bundle_count, printer) {
                     Ok(()) => RC_OK,
                     Err(rc) => rc,
                 }
@@ -531,14 +540,7 @@ fn step_2000_scan_library(state: &mut JobState, verbose: bool, printer: &Printer
     RC_OK
 }
 
-/// `step_3000_update_ledger()` — Reconciles dangling references, atomically writes `ledger.dat`
-/// (when `write_ledger` is true), and emits `rustc`-style diagnostics. Never deletes target files.
-fn step_3000_update_ledger(
-    state: &mut JobState,
-    write_ledger: bool,
-    verbose: bool,
-    printer: &Printer,
-) -> u8 {
+fn reconcile_check(state: &mut JobState) -> u8 {
     let dangling_tuples: Vec<(PathBuf, String, u64)> = state
         .scan
         .dangling
@@ -548,6 +550,23 @@ fn step_3000_update_ledger(
 
     state.reconcile = state.ledger.reconcile(state.now, &dangling_tuples);
     state.sysprint.orphans_tracked = state.ledger.quarantined.len();
+
+    if state.scan.dangling.is_empty() {
+        RC_OK
+    } else {
+        RC_WARNING
+    }
+}
+
+/// `step_3000_update_ledger()` — Reconciles dangling references, atomically writes `ledger.dat`
+/// (when `write_ledger` is true), and emits `rustc`-style diagnostics. Never deletes target files.
+fn step_3000_update_ledger(
+    state: &mut JobState,
+    write_ledger: bool,
+    verbose: bool,
+    printer: &Printer,
+) -> u8 {
+    reconcile_check(state);
 
     if write_ledger {
         if let Err(err) = state.ledger.save(&state.fds.ledger_file) {
