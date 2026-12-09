@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SWEEPER
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.3 SV v0.2.1
 //!   REMARKS:      ARCHIVE-BEFORE-PURGE (`.tar.gz` COMPACTION VIA NATIVE
 //!                 `/usr/bin/tar`), GOOGLE DRIVE BACKUP GATE (`step_4350`),
 //!                 FLAT `~/.tgc_trash/manifest.dat`, TWO-TIER 7-DAY PURGE,

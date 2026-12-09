@@ -1,6 +1,6 @@
 # Garbage Collector (`tgc`) Security & Reliability Bounty Report — 2026-12-09
 
-**Project:** The Garbage Collector (`tgc` — `y2026.2 SV v0.2.0`)  
+**Project:** The Garbage Collector (`tgc` — `y2026.3 SV v0.2.1`)  
 **Repository:** `Nostalgintosh/Garbage-Collector`  
 **Branch:** `bounty/daily-2026-12-09`  
 **License:** `MIT OR Apache-2.0` (see [`BRIEF.md`](../../BRIEF.md))  

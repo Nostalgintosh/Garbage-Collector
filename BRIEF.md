@@ -10,7 +10,7 @@
 > TGC is available under your choice of MIT or Apache 2.0. Both permit private and commercial use and closed-source distribution, subject to the terms of the chosen license.
 
 # BRIEF — Baseline Rights, Intent, & Explanation File
-**Release Version:** [`y2026.2 SV v0.2.0`](https://github.com/Nostalgintosh/Garbage-Collector/tree/v0.2.0)  
+**Release Version:** [`y2026.3 SV v0.2.1`](https://github.com/Nostalgintosh/Garbage-Collector/tree/v0.2.1)  
 **Project:** The Garbage Collector (tgc)  
 **Copyright:** Copyright (c) 2026 Nostalgintosh  
 **Available License Tracks:** `MIT` | `Apache-2.0`  
@@ -126,6 +126,8 @@ The release version update introduces no new dependencies, tools, or third-party
 - The governing MIT and Apache 2.0 texts and Cargo license expression continue to apply.
 
 - The three listings display structured scan, ledger, and ignore-file data. Library Check uses the existing structured scan results and macOS system calls to resolve account names and format modification times. The dry run shares the CLI's ownership checks, reconciliation, and safety gates.
+
+### y2026.3 SV v0.2.1
 
 #### Security hardening and bounty audit (2026-12-09)
 
