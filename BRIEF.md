@@ -126,3 +126,9 @@ The release version update introduces no new dependencies, tools, or third-party
 - The governing MIT and Apache 2.0 texts and Cargo license expression continue to apply.
 
 - The three listings display structured scan, ledger, and ignore-file data. Library Check uses the existing structured scan results and macOS system calls to resolve account names and format modification times. The dry run shares the CLI's ownership checks, reconciliation, and safety gates.
+
+#### Security hardening and bounty audit (2026-12-09)
+
+- Reviewed the restore confinement checks, `tar`/`rclone` argument separation, manifest delimiter/control-character sanitization, trailing-slash protection matching, and backup/deletion symlink checks on branch `bounty/daily-2026-12-09` (documented in [`docs/audits/2026-12-09-bounty-report.md`](docs/audits/2026-12-09-bounty-report.md)).
+- The update uses original Rust code and the Rust standard library. It adds no external crates, bundled tools, or third-party material.
+- The governing MIT and Apache 2.0 texts and the Cargo license expression (`MIT OR Apache-2.0`) continue to apply.

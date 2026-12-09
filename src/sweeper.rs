@@ -82,6 +82,25 @@ pub struct PurgeReport {
     pub errors: Vec<(PathBuf, String)>,
 }
 
+/// Sanitizes an entry basename for use inside `<timestamp>_<name>.tar.gz`
+/// so the archive filename never contains manifest delimiters (`|`), path
+/// separators, or control characters while remaining human-readable.
+fn sanitize_archive_component(name: &str) -> String {
+    let sanitized: String = name
+        .chars()
+        .map(|ch| match ch {
+            '|' | '/' | '\\' | '\0' => '_',
+            c if c.is_control() => '_',
+            other => other,
+        })
+        .collect();
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        "orphan".to_string()
+    } else {
+        sanitized
+    }
+}
+
 /// STEP 4300: COMPACT EXPIRED TARGET TO `.tar.gz`, BACKUP TO GOOGLE DRIVE (`STEP 4350`),
 /// APPEND FLAT `manifest.dat`, AND ONLY THEN REMOVE ORIGINAL.
 /// If Google Drive backup fails (and `require_backup` is true), returns `Err(12)` and
@@ -94,21 +113,31 @@ pub fn step_4300_compact_and_drop(
     require_backup: bool,
     rclone_remote: Option<&str>,
 ) -> Result<(String, u64), u8> {
+    let target_str = locked_target.to_string_lossy();
+    if target_str.chars().any(char::is_control) {
+        eprintln!(
+            "error[GC017]: refusing to compact path containing control characters: {:?}",
+            locked_target
+        );
+        return Err(guard::RC_SEVERE);
+    }
+
     fs::create_dir_all(trash_dir).map_err(|_| guard::RC_SEVERE)?;
 
     let name = locked_target
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("orphan");
+        .ok_or(guard::RC_SEVERE)?;
+    let safe_archive_stem = sanitize_archive_component(name);
     let parent_dir = locked_target.parent().ok_or(guard::RC_SEVERE)?;
 
     // Choose collision-free `<timestamp>_<name>.tar.gz` filename inside trash_dir
-    let mut archive_name = format!("{timestamp}_{name}.tar.gz");
+    let mut archive_name = format!("{timestamp}_{safe_archive_stem}.tar.gz");
     let mut archive_path = trash_dir.join(&archive_name);
     if archive_path.exists() {
         let mut idx = 1u32;
         loop {
-            let candidate = format!("{timestamp}_{name}-{idx}.tar.gz");
+            let candidate = format!("{timestamp}_{safe_archive_stem}-{idx}.tar.gz");
             let cand_path = trash_dir.join(&candidate);
             if !cand_path.exists() {
                 archive_name = candidate;
@@ -119,12 +148,14 @@ pub fn step_4300_compact_and_drop(
         }
     }
 
-    // 1. Compress using native macOS tar (-C preserves relative folder/file name cleanly)
+    // 1. Compress using native macOS tar (-C preserves relative folder/file name cleanly;
+    //    `--` prevents leading `-` filenames from being parsed as tar options).
     let status = Command::new("/usr/bin/tar")
         .args(["-czf"])
         .arg(&archive_path)
         .arg("-C")
         .arg(parent_dir)
+        .arg("--")
         .arg(name)
         .status()
         .map_err(|e| {
@@ -170,8 +201,17 @@ pub fn step_4300_compact_and_drop(
         guard::RC_SEVERE
     })?;
 
-    // 4. Only delete original AFTER compaction + Drive backup + manifest append succeed
-    if locked_target.is_dir() {
+    // 4. Only delete original AFTER compaction + Drive backup + manifest append succeed.
+    //    Re-stat without following symlinks to narrow the TOCTOU window after tar/upload.
+    let pre_delete_meta = fs::symlink_metadata(locked_target).map_err(|_| 8u8)?;
+    if pre_delete_meta.file_type().is_symlink() {
+        eprintln!(
+            "error[GC015]: refusing to delete target replaced by symlink: {}",
+            locked_target.display()
+        );
+        return Err(guard::RC_SEVERE);
+    }
+    if pre_delete_meta.is_dir() {
         fs::remove_dir_all(locked_target).map_err(|_| 8u8)?;
     } else {
         fs::remove_file(locked_target).map_err(|_| 8u8)?;
@@ -411,6 +451,9 @@ pub fn verify_safe_target(path: &Path, home: &Path) -> Result<(), String> {
     }
 
     let entry_name = entry_os.to_string_lossy();
+    if entry_name.chars().any(char::is_control) {
+        return Err("target name contains disallowed control characters".to_string());
+    }
     if is_safelisted(&entry_name) {
         return Err(format!("`{entry_name}` is protected by the built-in safelist"));
     }
@@ -596,8 +639,11 @@ pub fn purge_trash(
                 out.push('\n');
             }
             let tmp = trash_dir.join("manifest.dat.tmp");
-            if fs::write(&tmp, out).is_ok() {
-                let _ = fs::rename(&tmp, &manifest_path);
+            if let Ok(mut file) = fs::File::create(&tmp) {
+                if file.write_all(out.as_bytes()).is_ok() && file.sync_all().is_ok() {
+                    drop(file);
+                    let _ = fs::rename(&tmp, &manifest_path);
+                }
             }
         }
     }
@@ -897,6 +943,71 @@ mod tests {
         );
         assert_eq!(due.staged.len(), 1);
         assert!(!target.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compacts_and_restores_leading_dash_and_pipe_names_safely() {
+        let base = std::env::temp_dir().join(format!("tgc_bounty_names_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let fds = FileDescriptors::resolve(&base, None);
+
+        // 1. Leading `-` folder name would inject a CLI flag into `/usr/bin/tar` without `--`
+        let dash_dir = base.join("Library/Caches/--exclude=secret");
+        fs::create_dir_all(&dash_dir).unwrap();
+        fs::write(dash_dir.join("data.bin"), b"dash-payload").unwrap();
+
+        let (dash_arch, _) =
+            step_4300_compact_and_drop(&dash_dir, &fds.trash_dir, &base, 1_764_718_801, false, None)
+                .expect("leading-dash entry must compact without tar argument injection");
+        assert!(!dash_dir.exists());
+        assert!(fds.trash_dir.join(&dash_arch).exists());
+
+        let restored_dash = step_5000_restore_archive(
+            "--exclude=secret",
+            &fds.trash_dir,
+            &fds.ledger_file,
+            &base,
+            &fds.audit_file,
+        )
+        .expect("leading-dash entry must restore cleanly");
+        assert_eq!(restored_dash, dash_dir);
+        assert_eq!(fs::read(dash_dir.join("data.bin")).unwrap(), b"dash-payload");
+
+        // 2. Folder containing `|` must not corrupt `manifest.dat` delimiter splitting
+        let pipe_dir = base.join("Library/Caches/App | Special");
+        fs::create_dir_all(&pipe_dir).unwrap();
+        fs::write(pipe_dir.join("note.txt"), b"pipe-payload").unwrap();
+
+        let (pipe_arch, _) =
+            step_4300_compact_and_drop(&pipe_dir, &fds.trash_dir, &base, 1_764_718_802, false, None)
+                .expect("pipe-containing entry must compact cleanly");
+        assert!(
+            !pipe_arch.contains('|'),
+            "sanitized archive filename must not contain manifest delimiter `|`"
+        );
+        assert!(!pipe_dir.exists());
+
+        let restored_pipe = step_5000_restore_archive(
+            "App | Special",
+            &fds.trash_dir,
+            &fds.ledger_file,
+            &base,
+            &fds.audit_file,
+        )
+        .expect("pipe-containing entry must restore cleanly from manifest.dat");
+        assert_eq!(restored_pipe, pipe_dir);
+        assert_eq!(fs::read(pipe_dir.join("note.txt")).unwrap(), b"pipe-payload");
+
+        // 3. Control characters (newline) must be rejected to prevent manifest/audit injection
+        let nl_path = base.join("Library/Caches/evil\n1764718800_fake.tar.gz|/tmp/pwn");
+        assert!(verify_safe_target(&nl_path, &base).is_err());
+        assert_eq!(
+            step_4300_compact_and_drop(&nl_path, &fds.trash_dir, &base, 1_764_718_803, false, None),
+            Err(RC_SEVERE)
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

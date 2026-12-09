@@ -58,12 +58,23 @@ pub fn step_4350_backup_to_gdrive(
         let file_name = archive_path.file_name().ok_or(RC_SEVERE)?;
         let dest_file = dest_dir.join(file_name);
 
+        if let Ok(dest_meta) = fs::symlink_metadata(&dest_file) {
+            if dest_meta.file_type().is_symlink() {
+                eprintln!(
+                    "error[GC031]: refusing to overwrite symlink backup target {}",
+                    dest_file.display()
+                );
+                return Err(RC_SEVERE);
+            }
+        }
+
         let copied_bytes = fs::copy(archive_path, &dest_file).map_err(|e| {
             eprintln!("error[GC031]: Google Drive copy failed: {}", e);
             RC_SEVERE
         })?;
 
         if copied_bytes != expected_bytes {
+            let _ = fs::remove_file(&dest_file);
             eprintln!(
                 "error[GC032]: backup size mismatch (src {} B != dst {} B)",
                 expected_bytes, copied_bytes
@@ -73,10 +84,12 @@ pub fn step_4350_backup_to_gdrive(
         match archives_match(archive_path, &dest_file, expected_bytes) {
             Ok(true) => {}
             Ok(false) => {
+                let _ = fs::remove_file(&dest_file);
                 eprintln!("error[GC032]: backup content differs from the original archive");
                 return Err(RC_SEVERE);
             }
             Err(err) => {
+                let _ = fs::remove_file(&dest_file);
                 eprintln!("error[GC032]: could not verify backup content: {err}");
                 return Err(RC_SEVERE);
             }
@@ -88,8 +101,13 @@ pub fn step_4350_backup_to_gdrive(
 
     // Method 2: Headless fallback via `rclone`
     if let Some(remote) = rclone_remote {
+        if remote.is_empty() || remote.starts_with('-') || remote.chars().any(char::is_control) {
+            eprintln!("error[GC034]: invalid rclone remote specification: {remote:?}");
+            return Err(RC_SEVERE);
+        }
+
         let status = Command::new("rclone")
-            .args(["copy", "--checksum"])
+            .args(["copy", "--checksum", "--"])
             .arg(archive_path)
             .arg(remote)
             .status()
@@ -198,6 +216,27 @@ mod tests {
 
         let res = step_4350_backup_to_gdrive(&archive, &base, None);
         assert_eq!(res, Err(RC_SEVERE));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rejects_flag_like_rclone_remote_argument_injection() {
+        let base = std::env::temp_dir().join(format!("tgc_backup_rclone_inj_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let archive = base.join("1764718800_orphan.tar.gz");
+        fs::write(&archive, b"archive-bytes").unwrap();
+
+        assert_eq!(
+            step_4350_backup_to_gdrive(&archive, &base, Some("--config=/tmp/evil.conf")),
+            Err(RC_SEVERE)
+        );
+        assert_eq!(
+            step_4350_backup_to_gdrive(&archive, &base, Some("")),
+            Err(RC_SEVERE)
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

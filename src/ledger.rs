@@ -400,10 +400,10 @@ impl Ledger {
 
     pub fn is_protected(&self, path: &Path, identifier: &str, home: &Path) -> bool {
         let path_str = path.to_string_lossy();
-        let path_lower = path_str.to_ascii_lowercase();
+        let path_lower = trim_trailing_slashes(&path_str.to_ascii_lowercase()).to_string();
         let canon_path_lower = fs::canonicalize(path)
             .ok()
-            .map(|p| p.to_string_lossy().to_ascii_lowercase());
+            .map(|p| trim_trailing_slashes(&p.to_string_lossy().to_ascii_lowercase()).to_string());
         let id_lower = identifier.to_ascii_lowercase();
         let file_name_lower = path
             .file_name()
@@ -412,16 +412,27 @@ impl Ledger {
 
         for target in self.protected.keys().chain(self.external_ignores.iter()) {
             let expanded = expand_tilde(target, home);
-            let target_lower = expanded.to_ascii_lowercase();
-            let canon_match = canon_path_lower.as_deref().is_some_and(|cp| {
-                cp == target_lower || cp.starts_with(&format!("{target_lower}/"))
-            });
-            if target_lower == path_lower
-                || target_lower == id_lower
-                || target_lower == file_name_lower
-                || path_lower.starts_with(&format!("{target_lower}/"))
-                || id_lower.starts_with(&format!("{target_lower}."))
-                || canon_match
+            let target_lower = trim_trailing_slashes(&expanded.to_ascii_lowercase()).to_string();
+            let canon_target_lower = fs::canonicalize(&expanded)
+                .ok()
+                .map(|p| trim_trailing_slashes(&p.to_string_lossy().to_ascii_lowercase()).to_string());
+
+            let matches_target = |candidate: &str| {
+                let canon_match = canon_path_lower.as_deref().is_some_and(|cp| {
+                    cp == candidate || cp.starts_with(&format!("{candidate}/"))
+                });
+                candidate == path_lower
+                    || candidate == id_lower
+                    || candidate == file_name_lower
+                    || path_lower.starts_with(&format!("{candidate}/"))
+                    || id_lower.starts_with(&format!("{candidate}."))
+                    || canon_match
+            };
+
+            if matches_target(&target_lower)
+                || canon_target_lower
+                    .as_deref()
+                    .is_some_and(matches_target)
             {
                 return true;
             }
@@ -545,6 +556,15 @@ pub fn now_epoch_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn trim_trailing_slashes(s: &str) -> &str {
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() && !s.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
 }
 
 fn expand_tilde(target: &str, home: &Path) -> String {
@@ -766,5 +786,31 @@ mod tests {
         assert_eq!(kept.size_bytes, 1024);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn protect_with_trailing_slash_matches_directory_and_children() {
+        let mut ledger = Ledger::default();
+        let home = PathBuf::from("/Users/test");
+        let dir = home.join("Library/Application Support/SomeTool");
+        let child = dir.join("settings.json");
+
+        ledger.reconcile(1000, &[(dir.clone(), "SomeTool".into(), 512)]);
+        let (inserted, removed) =
+            ledger.protect("~/Library/Application Support/SomeTool/".into(), 2000, &home);
+
+        assert!(inserted);
+        assert_eq!(
+            removed, 1,
+            "trailing-slash protect rule must evict matching quarantined directory"
+        );
+        assert!(
+            ledger.is_protected(&dir, "SomeTool", &home),
+            "trailing-slash protect rule must match directory without trailing slash"
+        );
+        assert!(
+            ledger.is_protected(&child, "settings.json", &home),
+            "trailing-slash protect rule must match child paths"
+        );
     }
 }
