@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-RESTORE
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.4 SV v0.2.2
 //!   PURPOSE:      UNPACK COMPACTED `.tar.gz` ARCHIVES FROM `~/.tgc_trash`
 //!                 USING FLAT `manifest.dat` AND PIN AS `P` (PROTECTED).
 //!
@@ -52,6 +52,10 @@ pub fn step_5000_restore_archive(
     home_dir: &Path,
     audit_file: &Path,
 ) -> Result<PathBuf, u8> {
+    if query.trim().is_empty() || query.chars().any(char::is_control) {
+        eprintln!("error[GC021]: restore query cannot be empty or contain control characters");
+        return Err(RC_WARN_OR_SKIP);
+    }
     let manifest_path = trash_dir.join("manifest.dat");
     let raw_manifest = fs::read_to_string(&manifest_path).map_err(|_| {
         eprintln!(
@@ -270,6 +274,16 @@ mod tests {
             &audit_path,
         );
         assert_eq!(conflict, Err(RC_WARN_OR_SKIP));
+
+        // Empty or whitespace-only query must never wildcard-match manifest.dat
+        assert_eq!(
+            step_5000_restore_archive("", &trash_dir, &ledger_path, &base, &audit_path),
+            Err(RC_WARN_OR_SKIP)
+        );
+        assert_eq!(
+            step_5000_restore_archive("   ", &trash_dir, &ledger_path, &base, &audit_path),
+            Err(RC_WARN_OR_SKIP)
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

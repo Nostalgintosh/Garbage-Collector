@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-GUARD
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.4 SV v0.2.2
 //!   PURPOSE:      CIRCUIT BREAKERS & BLAST-RADIUS LOCKS FOR TGC-MAC.
 //!
 //! DATA DIVISION — WORKING-STORAGE SECTION.
@@ -150,22 +150,55 @@ pub fn step_4210_canonical_trash_lock(target: &Path, trash_dir: &Path) -> Result
     Ok(canon_target)
 }
 
-/// Helper: Recursively sum file sizes without following symlinks.
+/// Helper: Iteratively sum file sizes without following symlinks or crossing Unix filesystems.
+/// Uses an explicit heap worklist so deeply nested directories can never overflow the call stack.
 pub fn dir_size_bytes(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let Ok(root_meta) = fs::symlink_metadata(path) else {
         return 0;
     };
-    if meta.file_type().is_symlink() {
+    if root_meta.file_type().is_symlink() {
         return 0;
     }
-    if meta.is_file() {
-        return meta.len();
+    if root_meta.is_file() {
+        return root_meta.len();
+    }
+    if !root_meta.is_dir() {
+        return 0;
     }
 
+    #[cfg(unix)]
+    let root_dev = {
+        use std::os::unix::fs::MetadataExt;
+        root_meta.dev()
+    };
+
     let mut total = 0u64;
-    if let Ok(entries) = fs::read_dir(path) {
+    let mut stack = vec![path.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
-            total = total.saturating_add(dir_size_bytes(&entry.path()));
+            let entry_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.dev() != root_dev {
+                    continue;
+                }
+            }
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                stack.push(entry_path);
+            }
         }
     }
     total
@@ -232,6 +265,23 @@ mod tests {
             Err(RC_SEVERE)
         );
         assert_eq!(step_4200_canonical_path_lock(&link, &base), Err(RC_SEVERE));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dir_size_bytes_handles_deep_nesting_without_stack_overflow() {
+        let base = std::env::temp_dir().join(format!("tgc_guard_deep_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut cur = base.clone();
+        // Nest 200 levels deep (safe on APFS path limits while proving iterative traversal).
+        for i in 0..200 {
+            cur = cur.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&cur).unwrap();
+        fs::write(cur.join("leaf.bin"), vec![42u8; 128]).unwrap();
+
+        assert_eq!(dir_size_bytes(&base), 128);
 
         let _ = fs::remove_dir_all(&base);
     }

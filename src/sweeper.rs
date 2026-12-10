@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SWEEPER
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.4 SV v0.2.2
 //!   REMARKS:      ARCHIVE-BEFORE-PURGE (`.tar.gz` COMPACTION VIA NATIVE
 //!                 `/usr/bin/tar`), GOOGLE DRIVE BACKUP GATE (`step_4350`),
 //!                 FLAT `~/.tgc_trash/manifest.dat`, TWO-TIER 7-DAY PURGE,
@@ -102,20 +102,28 @@ pub fn step_4300_compact_and_drop(
         .unwrap_or("orphan");
     let parent_dir = locked_target.parent().ok_or(guard::RC_SEVERE)?;
 
-    // Choose collision-free `<timestamp>_<name>.tar.gz` filename inside trash_dir
+    // Choose collision-free `<timestamp>_<name>.tar.gz` filename inside trash_dir.
+    // Use symlink_metadata so dangling symlinks are never overwritten by /usr/bin/tar.
     let mut archive_name = format!("{timestamp}_{name}.tar.gz");
     let mut archive_path = trash_dir.join(&archive_name);
-    if archive_path.exists() {
-        let mut idx = 1u32;
-        loop {
+    if fs::symlink_metadata(&archive_path).is_ok() {
+        let mut found = false;
+        for idx in 1u32..=10_000 {
             let candidate = format!("{timestamp}_{name}-{idx}.tar.gz");
             let cand_path = trash_dir.join(&candidate);
-            if !cand_path.exists() {
+            if fs::symlink_metadata(&cand_path).is_err() {
                 archive_name = candidate;
                 archive_path = cand_path;
+                found = true;
                 break;
             }
-            idx += 1;
+        }
+        if !found {
+            eprintln!(
+                "error[GC017]: exhausted archive collision slots for {}",
+                locked_target.display()
+            );
+            return Err(guard::RC_SEVERE);
         }
     }
 
@@ -253,7 +261,7 @@ pub fn sweep(
             continue;
         }
 
-        if !entry.path.exists() {
+        if fs::symlink_metadata(&entry.path).is_err() {
             if opts.execute {
                 stale_missing.push(entry.path.clone());
             }
@@ -419,6 +427,11 @@ pub fn verify_safe_target(path: &Path, home: &Path) -> Result<(), String> {
 }
 
 /// 3000-CHECK-OPEN-HANDLES — Checks if any live process holds an open handle via `lsof`.
+///
+/// Uses `-t` (terse PID-only output) because macOS `/usr/sbin/lsof +D <dir>` routinely
+/// exits with status `1` when unrelated system processes cannot be inspected, EVEN WHEN
+/// matching open handles ARE printed to stdout. Fails closed (`true`) if `lsof` cannot run
+/// or returns an unexpected fatal status so an in-use directory is never deleted blindly.
 pub fn has_open_handles(path: &Path) -> bool {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -426,6 +439,7 @@ pub fn has_open_handles(path: &Path) -> bool {
     };
 
     let mut cmd = Command::new("/usr/sbin/lsof");
+    cmd.arg("-t");
     if meta.is_dir() {
         cmd.arg("+D").arg(path);
     } else {
@@ -433,8 +447,14 @@ pub fn has_open_handles(path: &Path) -> bool {
     }
 
     match cmd.output() {
-        Ok(out) => out.status.success() && !out.stdout.is_empty(),
-        Err(_) => false,
+        Ok(out) => {
+            if out.stdout.iter().any(|b| !b.is_ascii_whitespace()) {
+                return true;
+            }
+            // lsof exits 0 (matches) or 1 (no matches / partial warnings); fail closed on other codes.
+            !matches!(out.status.code(), Some(0 | 1))
+        }
+        Err(_) => true,
     }
 }
 
@@ -897,6 +917,48 @@ mod tests {
         );
         assert_eq!(due.staged.len(), 1);
         assert!(!target.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_handle_guard_detects_open_file_inside_directory_and_skips_dangling_symlink_archive() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("tgc_lsof_bh2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("Library/Caches/com.active.app");
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("lock.db");
+
+        // Open file inside directory: has_open_handles MUST return true even though macOS lsof +D exits 1.
+        let handle = fs::File::create(&file_path).unwrap();
+        assert!(
+            has_open_handles(&dir),
+            "lsof +D must detect open handles inside a directory even on exit status 1"
+        );
+        assert!(has_open_handles(&file_path));
+        drop(handle);
+
+        // Once closed, no open handles remain.
+        assert!(!has_open_handles(&file_path));
+        assert!(!has_open_handles(&dir));
+
+        // Dangling symlink at primary archive path inside trash_dir must not be followed/clobbered.
+        let trash_dir = base.join(".tgc_trash");
+        fs::create_dir_all(&trash_dir).unwrap();
+        let outside_victim = base.join("never_create_me.bin");
+        let ts = 1_764_718_800u64;
+        symlink(
+            &outside_victim,
+            trash_dir.join(format!("{ts}_com.active.app.tar.gz")),
+        )
+        .unwrap();
+
+        let (archive_name, _) =
+            step_4300_compact_and_drop(&dir, &trash_dir, &base, ts, false, None).unwrap();
+        assert_eq!(archive_name, format!("{ts}_com.active.app-1.tar.gz"));
+        assert!(!outside_victim.exists(), "dangling symlink target must never be created");
 
         let _ = fs::remove_dir_all(&base);
     }

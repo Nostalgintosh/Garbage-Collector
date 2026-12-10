@@ -1,5 +1,15 @@
 # The Garbage Collector changelog
 
+## y2026.4 SV v0.2.2
+
+- Fixed the macOS `lsof +D` open-handle guard (`sweeper::has_open_handles`) to use `-t` PID output, handle macOS exit code `1` with matching stdout PIDs, and fail closed if `lsof` cannot run.
+- Converted `guard::dir_size_bytes` to iterative heap traversal with Unix same-filesystem (`dev()`) confinement to eliminate stack-overflow crashes on deeply nested directories.
+- Hardened `ledger.dat` and CLI validation: rejected empty/whitespace/control-char `tgc protect` and `tgc restore` queries, clamped fixed-width `PIC 9(10)`/`PIC 9(15)` fields on serialization, capped `ledger.dat`/`ignore.dat` read sizes, and switched `Ledger::save` to symlink rejection + exclusive `O_EXCL` unique temp files.
+- Hardened `Info.plist` parsing (`src/roots.rs`): enforced top-level `<dict>` depth tracking, skipped XML comments, fixed `&amp;` double-unescaping order, rejected symlinked/oversized plists, and added `--` before `path` in `/usr/bin/plutil`.
+- Hardened the macOS TUI (`src/tui.rs`, `src/tui/library_report.rs`, `src/tui/ledger_reports.rs`) against `panic = "abort"` terminal corruption: removed unchecked map indexing, switched `Frame` math to saturating arithmetic, stripped control/escape characters in `Frame::draw_row`, and used checked `i64::try_from` for timestamps.
+- Hardened `sweeper.rs` (dangling-symlink collision checks via `symlink_metadata`, bounded collision index), `main.rs` (ignore empty `TGC_RCLONE_REMOTE`), `cache_preview.rs` (check `~/Library` on macOS), and `scripts/install.sh` (`mktemp` staging + `< 2.88 MB` binary size check).
+- Note: `y2026.3 SV v0.2.1` was assigned to the earlier `bounty/daily-2026-12-09` PR branch (`BH-01`..`BH-05`).
+
 ## y2026.2 SV v0.2.0
 
 - Added a macOS installer that signs TGC with a stable identity so macOS can retain app-data access approvals across reinstalls.

@@ -522,12 +522,12 @@ struct Frame {
 
 impl Frame {
     fn new(columns: usize, rows: usize, palette: Palette) -> Self {
-        let width = columns - 2;
+        let width = columns.saturating_sub(2).max(4);
         let mut frame = Self {
             text: format!("{}\x1b[H\x1b[2J\r\n", palette.sgr(Style::Text)),
             width,
             next_row: 2,
-            bottom: rows - usize::from(rows > MIN_ROWS),
+            bottom: rows.saturating_sub(usize::from(rows > MIN_ROWS)),
             palette,
         };
         frame.rule('┌', '┐');
@@ -539,7 +539,7 @@ impl Frame {
         self.text.push_str(self.palette.sgr(Style::Border));
         self.text.push(' ');
         self.text.push(left);
-        self.text.push_str(&"─".repeat(self.width - 2));
+        self.text.push_str(&"─".repeat(self.width.saturating_sub(2)));
         self.text.push(right);
         self.text.push_str("\r\n");
         self.next_row += 1;
@@ -558,16 +558,19 @@ impl Frame {
         self.text.push_str(self.palette.sgr(first_style));
         if matches!(first_style, Style::Header | Style::Selected) {
             // Fill the bar before drawing its label.
-            self.text.push_str(&" ".repeat(self.width - 2));
+            self.text.push_str(&" ".repeat(self.width.saturating_sub(2)));
             let _ = write!(self.text, "\x1b[{}G", 3);
         }
         self.text.push(' ');
+        let max_cells = self.width.saturating_sub(4);
         let mut width = 0;
         'row: for (text, style) in parts {
             self.text.push_str(self.palette.sgr(style));
             for ch in text.chars() {
+                // Never emit raw terminal control/escape sequences from untrusted text.
+                let ch = if ch.is_control() { ' ' } else { ch };
                 width += cell_budget(ch);
-                if width > self.width - 4 {
+                if width > max_cells {
                     break 'row;
                 }
                 self.text.push(ch);
@@ -579,7 +582,7 @@ impl Frame {
     }
 
     fn footer(&mut self, shortcuts: &[&str]) {
-        let separator = self.bottom - shortcuts.len() - 1;
+        let separator = self.bottom.saturating_sub(shortcuts.len().saturating_add(1));
         while self.next_row < separator {
             self.row("", Style::Text);
         }
@@ -639,5 +642,26 @@ fn cell_budget(ch: char) -> usize {
         1
     } else {
         2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_handles_tiny_dimensions_and_strips_escape_sequences() {
+        // Tiny dimensions must never panic with integer underflow.
+        let mut tiny = Frame::new(2, 2, Palette::Plain);
+        tiny.row("tiny", Style::Text);
+        tiny.footer(&["Q Quit", "B Back", "Extra"]);
+
+        // Normal dimensions must strip raw terminal escape/control bytes from text.
+        let mut frame = Frame::new(40, 14, Palette::Plain);
+        frame.row("safe \x1b[31mRED\x07 text", Style::Text);
+        frame.footer(&["Q Quit"]);
+        assert!(!frame.text.contains("\x1b[31m"));
+        assert!(!frame.text.contains('\x07'));
+        assert!(frame.text.contains("safe "));
     }
 }

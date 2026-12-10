@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-MAC
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.4 SV v0.2.2
 //!   DATE-WRITTEN: 2026-12-02
 //!   REMARKS:      THE GARBAGE COLLECTOR (TGC) — MACOS EDITION.
 //!                 TREATS ~/Library METADATA LIKE RUST OWNERSHIP WITH A
@@ -188,7 +188,11 @@ fn main() -> ExitCode {
                     rclone_remote,
                     no_backup,
                 } => {
-                    let remote = rclone_remote.or_else(|| env::var("TGC_RCLONE_REMOTE").ok());
+                    let remote = rclone_remote.or_else(|| {
+                        env::var("TGC_RCLONE_REMOTE")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    });
                     submit_sweep_job(&mut state, execute, force, verbose, remote, !no_backup, &printer)
                 }
                 Command::Protect {

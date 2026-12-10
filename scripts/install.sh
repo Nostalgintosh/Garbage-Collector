@@ -25,11 +25,22 @@ if [ -z "$IDENT" ]; then
 fi
 
 cargo build --release
+BIN_BYTES=$(wc -c < target/release/tgc | tr -d ' ')
+MAX_BYTES=3019898
+if [ "$BIN_BYTES" -ge "$MAX_BYTES" ]; then
+    echo "install.sh: release binary exceeds 2.88 MB budget ($BIN_BYTES bytes)" >&2
+    exit 12
+fi
 mkdir -p "$DEST"
-cp target/release/tgc "$DEST/tgc.new"
+STAGE=$(mktemp "$DEST/.tgc.XXXXXX")
+cleanup() { rm -f "$STAGE"; }
+trap cleanup EXIT INT TERM
+cp target/release/tgc "$STAGE"
+chmod 0755 "$STAGE"
 codesign --force --sign "$IDENT" --identifier com.local.tgc \
-    --options runtime "$DEST/tgc.new"
-mv -f "$DEST/tgc.new" "$DEST/tgc"
+    --options runtime "$STAGE"
+mv -f "$STAGE" "$DEST/tgc"
+trap - EXIT INT TERM
 codesign --verify --strict "$DEST/tgc"
 codesign -dr - "$DEST/tgc" 2>&1 | sed -n 's/^designated => /designated: /p'
 "$DEST/tgc" --version

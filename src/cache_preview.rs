@@ -62,7 +62,13 @@ fn cache_target(application: &str) -> Result<PathBuf, &'static str> {
     };
     let home = || absolute_env("HOME");
     let root = match env::consts::OS {
-        "macos" => home().map(|p| p.join("Library/Caches")),
+        "macos" => {
+            let lib = home()
+                .map(|p| p.join("Library"))
+                .ok_or("no absolute user cache location is available")?;
+            checked_dir(&lib).map_err(|_| "user cache root is unavailable or redirected")?;
+            Some(lib.join("Caches"))
+        }
         "linux" => absolute_env("XDG_CACHE_HOME").or_else(|| home().map(|p| p.join(".cache"))),
         "windows" => absolute_env("LOCALAPPDATA"),
         _ => return Err("cache preview is unavailable on this operating system"),
