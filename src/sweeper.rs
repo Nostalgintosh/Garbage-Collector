@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SWEEPER
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.5 SV v0.2.3
 //!   REMARKS:      ARCHIVE-BEFORE-PURGE (`.tar.gz` COMPACTION VIA NATIVE
 //!                 `/usr/bin/tar`), GOOGLE DRIVE BACKUP GATE (`step_4350`),
 //!                 FLAT `~/.tgc_trash/manifest.dat`, TWO-TIER 7-DAY PURGE,
@@ -36,7 +36,7 @@ use std::process::Command;
 
 use crate::backup;
 use crate::guard;
-use crate::ledger::{Ledger, LedgerRecord};
+use crate::ledger::{write_atomic_checked, Ledger, LedgerRecord};
 use crate::roots::OwnerIndex;
 use crate::scanner::{is_safelisted, SCAN_CATEGORIES};
 
@@ -100,6 +100,16 @@ pub fn step_4300_compact_and_drop(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("orphan");
+    let target_str = locked_target.to_string_lossy();
+    if name.chars().any(|c| matches!(c, '\n' | '\r' | '\0'))
+        || target_str.chars().any(|c| matches!(c, '\n' | '\r' | '\0'))
+    {
+        eprintln!(
+            "error[GC018]: target name contains invalid line-break or NUL characters: {}",
+            locked_target.display()
+        );
+        return Err(guard::RC_SEVERE);
+    }
     let parent_dir = locked_target.parent().ok_or(guard::RC_SEVERE)?;
 
     // Choose collision-free `<timestamp>_<name>.tar.gz` filename inside trash_dir
@@ -158,6 +168,16 @@ pub fn step_4300_compact_and_drop(
 
     // 3. Append `<ARCHIVE_FILENAME>|<ORIGINAL_ABS_PATH>` to flat `~/.tgc_trash/manifest.dat`
     let manifest_path = trash_dir.join("manifest.dat");
+    if let Ok(meta) = fs::symlink_metadata(&manifest_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            let _ = fs::remove_file(&archive_path);
+            eprintln!(
+                "error[GC018]: refusing to append to symlinked or non-regular manifest: {}",
+                manifest_path.display()
+            );
+            return Err(guard::RC_SEVERE);
+        }
+    }
     let mut manifest = OpenOptions::new()
         .create(true)
         .append(true)
@@ -453,8 +473,25 @@ pub fn purge_trash(
         ..PurgeReport::default()
     };
 
-    if !trash_dir.exists() {
-        return report;
+    match fs::symlink_metadata(trash_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                report.errors.push((
+                    trash_dir.to_path_buf(),
+                    "refused to purge symlinked or non-directory trash root".to_string(),
+                ));
+                report.guard_abort_rc = Some(guard::RC_SEVERE);
+                return report;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return report,
+        Err(err) => {
+            report
+                .errors
+                .push((trash_dir.to_path_buf(), format!("cannot stat trash dir: {err}")));
+            report.guard_abort_rc = Some(guard::RC_SEVERE);
+            return report;
+        }
     }
 
     let entries = match fs::read_dir(trash_dir) {
@@ -579,25 +616,33 @@ pub fn purge_trash(
     // Atomically prune purged archive entries from flat `manifest.dat`
     if opts.execute && !purged_archive_names.is_empty() {
         let manifest_path = trash_dir.join("manifest.dat");
-        if let Ok(raw) = fs::read_to_string(&manifest_path) {
-            let kept: Vec<&str> = raw
-                .lines()
-                .filter(|line| {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        return false;
-                    }
-                    let arch = trimmed.split('|').next().unwrap_or("");
-                    !purged_archive_names.contains(arch)
-                })
-                .collect();
-            let mut out = kept.join("\n");
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            let tmp = trash_dir.join("manifest.dat.tmp");
-            if fs::write(&tmp, out).is_ok() {
-                let _ = fs::rename(&tmp, &manifest_path);
+        let manifest_ok = match fs::symlink_metadata(&manifest_path) {
+            Ok(m) => !m.file_type().is_symlink() && m.is_file(),
+            Err(_) => false,
+        };
+        if manifest_ok {
+            if let Ok(raw) = fs::read_to_string(&manifest_path) {
+                let kept: Vec<&str> = raw
+                    .lines()
+                    .filter(|line| {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            return false;
+                        }
+                        let arch = trimmed.split('|').next().unwrap_or("");
+                        !purged_archive_names.contains(arch)
+                    })
+                    .collect();
+                let mut out = kept.join("\n");
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                if let Err(err) = write_atomic_checked(&manifest_path, out.as_bytes()) {
+                    report.errors.push((
+                        manifest_path,
+                        format!("failed to update manifest.dat safely: {err}"),
+                    ));
+                }
             }
         }
     }
@@ -615,6 +660,11 @@ fn log_audit(
     path: &Path,
     detail: &str,
 ) {
+    if let Ok(meta) = fs::symlink_metadata(audit_file) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return;
+        }
+    }
     if let Some(parent) = audit_file.parent() {
         if fs::create_dir_all(parent).is_err() {
             return;
@@ -622,12 +672,22 @@ fn log_audit(
     }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(audit_file) {
         let mode = if execute { "EXECUTE" } else { "DRY_RUN" };
+        let clean_path = sanitize_audit_field(&path.to_string_lossy());
+        let clean_detail = sanitize_audit_field(detail);
         let _ = writeln!(
             file,
-            "{now}\t{mode}\t{action}\t{size_bytes}\t{}\t{detail}",
-            path.display()
+            "{now}\t{mode}\t{action}\t{size_bytes}\t{clean_path}\t{clean_detail}"
         );
     }
+}
+
+pub(crate) fn sanitize_audit_field(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' | '\0' => ' ',
+            other => other,
+        })
+        .collect()
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -895,8 +955,77 @@ mod tests {
             1000 + DROP_TTL_SECS,
             opts(),
         );
-        assert_eq!(due.staged.len(), 1);
+        assert!(due.staged.len() == 1);
         assert!(!target.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn purge_trash_blocks_symlinked_trash_and_manifest_tmp_clobber_and_newline_names() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("tgc_sweeper_hardening_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. Symlinked trash_dir must abort with RC=12 and preserve files in symlink target
+        let victim_dir = base.join("victim_dir");
+        fs::create_dir_all(&victim_dir).unwrap();
+        let victim_file = victim_dir.join("1000_important.tar.gz");
+        fs::write(&victim_file, b"keep-me").unwrap();
+        let symlink_trash = base.join("symlink_trash");
+        symlink(&victim_dir, &symlink_trash).unwrap();
+
+        let purge_report = purge_trash(
+            &symlink_trash,
+            &base.join("audit.log"),
+            1000 + TRASH_PURGE_TTL_SECS,
+            PurgeOptions {
+                execute: true,
+                force: false,
+            },
+        );
+        assert_eq!(purge_report.guard_abort_rc, Some(RC_SEVERE));
+        assert!(victim_file.exists(), "victim file must remain intact");
+
+        // 2. Pre-planted symlink at manifest.dat.tmp must NOT be clobbered during purge_trash
+        let real_trash = base.join("real_trash");
+        fs::create_dir_all(&real_trash).unwrap();
+        let old_arch = real_trash.join("1000_old.tar.gz");
+        let keep_arch = real_trash.join("9999999999_keep.tar.gz");
+        fs::write(&old_arch, b"old").unwrap();
+        fs::write(&keep_arch, b"new").unwrap();
+        fs::write(
+            real_trash.join("manifest.dat"),
+            "1000_old.tar.gz|/tmp/old\n9999999999_keep.tar.gz|/tmp/keep\n",
+        )
+        .unwrap();
+
+        let clobber_target = base.join("do_not_clobber.txt");
+        fs::write(&clobber_target, b"ORIGINAL_DATA").unwrap();
+        symlink(&clobber_target, real_trash.join("manifest.dat.tmp")).unwrap();
+
+        let report = purge_trash(
+            &real_trash,
+            &base.join("audit.log"),
+            1000 + TRASH_PURGE_TTL_SECS,
+            PurgeOptions {
+                execute: true,
+                force: false,
+            },
+        );
+        assert_eq!(report.purged_items, 1);
+        assert_eq!(fs::read_to_string(&clobber_target).unwrap(), "ORIGINAL_DATA");
+        let updated_manifest = fs::read_to_string(real_trash.join("manifest.dat")).unwrap();
+        assert!(!updated_manifest.contains("1000_old.tar.gz"));
+        assert!(updated_manifest.contains("9999999999_keep.tar.gz"));
+
+        // 3. Directory name containing newline must be rejected before manifest injection
+        let nl_dir = base.join("Library/Caches/evil\n0_fake.tar.gz");
+        fs::create_dir_all(&nl_dir).unwrap();
+        let nl_res = step_4300_compact_and_drop(&nl_dir, &real_trash, &base, 2000, false, None);
+        assert_eq!(nl_res, Err(RC_SEVERE));
+        assert!(nl_dir.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

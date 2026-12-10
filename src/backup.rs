@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-BACKUP
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.5 SV v0.2.3
 //!   PURPOSE:      ZERO-CRATE GOOGLE DRIVE BACKUP GATE BEFORE DELETION.
 //!
 //! ENVIRONMENT DIVISION.
@@ -137,17 +137,34 @@ fn archives_match(source: &Path, backup: &Path, mut remaining: u64) -> io::Resul
     Ok(source.read(&mut extra)? == 0 && backup.read(&mut extra)? == 0)
 }
 
-/// Scans `~/Library/CloudStorage/` for `GoogleDrive-*`
+/// Scans `~/Library/CloudStorage/` for `GoogleDrive-*` mounts containing a live `My Drive/` directory.
 pub fn find_macos_gdrive_mount(home_dir: &Path) -> Option<PathBuf> {
     let cloud_dir = home_dir.join("Library").join("CloudStorage");
+    let cloud_meta = fs::symlink_metadata(&cloud_dir).ok()?;
+    if cloud_meta.file_type().is_symlink() || !cloud_meta.is_dir() {
+        return None;
+    }
     let entries = fs::read_dir(cloud_dir).ok()?;
 
     let mut mounts: Vec<PathBuf> = entries
         .flatten()
         .filter(|e| {
-            e.file_name()
+            let Ok(ft) = e.file_type() else {
+                return false;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                return false;
+            }
+            if !e
+                .file_name()
                 .to_string_lossy()
                 .starts_with("GoogleDrive-")
+            {
+                return false;
+            }
+            let my_drive = e.path().join("My Drive");
+            fs::symlink_metadata(&my_drive)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
         })
         .map(|e| e.path())
         .collect();
@@ -198,6 +215,34 @@ mod tests {
 
         let res = step_4350_backup_to_gdrive(&archive, &base, None);
         assert_eq!(res, Err(RC_SEVERE));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_stale_or_symlinked_gdrive_mounts_for_live_mount() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("tgc_backup_mount_filter_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let cloud = base.join("Library/CloudStorage");
+        let stale = cloud.join("GoogleDrive-aaa_stale");
+        let symlink_target = base.join("outside_mount");
+        let live = cloud.join("GoogleDrive-zzz_live/My Drive");
+        fs::create_dir_all(&stale).unwrap(); // No `My Drive/` subdirectory
+        fs::create_dir_all(symlink_target.join("My Drive")).unwrap();
+        fs::create_dir_all(&live).unwrap();
+        symlink(&symlink_target, cloud.join("GoogleDrive-000_symlink")).unwrap();
+
+        let archive = base.join("1764718800_app.tar.gz");
+        fs::write(&archive, b"archive-bytes").unwrap();
+
+        step_4350_backup_to_gdrive(&archive, &base, None).unwrap();
+        assert!(live.join(BACKUP_SUBDIR).join("1764718800_app.tar.gz").exists());
+        assert!(!stale.join("My Drive").exists());
+        assert!(!symlink_target.join("My Drive").join(BACKUP_SUBDIR).exists());
 
         let _ = fs::remove_dir_all(&base);
     }

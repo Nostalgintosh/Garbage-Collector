@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-GUARD
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.5 SV v0.2.3
 //!   PURPOSE:      CIRCUIT BREAKERS & BLAST-RADIUS LOCKS FOR TGC-MAC.
 //!
 //! DATA DIVISION — WORKING-STORAGE SECTION.
@@ -79,10 +79,64 @@ pub fn step_4100_check_sweep_cap(targets: &[PathBuf], force: bool) -> Result<u64
 }
 
 /// STEP 4200: CANONICAL PATH LOCK
-/// Guarantees the target is NOT a symlink, resolves strictly inside
-/// `$HOME/Library/`, and is never `tgc`'s own state directory.
+/// Guarantees `~/Library`, the category parent, and the target are NOT symlinks,
+/// resolves strictly inside an allowed `$HOME/Library/<category>/`, and is never
+/// `tgc`'s own state directory.
 pub fn step_4200_canonical_path_lock(target: &Path, home_dir: &Path) -> Result<PathBuf, u8> {
-    // 1. Reject symlinks BEFORE canonicalization (symlink_metadata does not follow links)
+    // 1. Reject symlinked ~/Library root before canonicalization
+    let library_dir = home_dir.join("Library");
+    let lib_meta = fs::symlink_metadata(&library_dir).map_err(|e| {
+        eprintln!(
+            "error[GC014]: cannot stat Library root {}: {}",
+            library_dir.display(),
+            e
+        );
+        RC_SEVERE
+    })?;
+    if lib_meta.file_type().is_symlink() || !lib_meta.is_dir() {
+        eprintln!(
+            "error[GC015]: path lock rejected symlinked or non-directory Library root: {}",
+            library_dir.display()
+        );
+        return Err(RC_SEVERE);
+    }
+
+    // 2. Reject symlinked category parent (e.g., ~/Library/Caches -> ~/Library/Keychains)
+    let Some(cat_dir) = target.parent() else {
+        eprintln!(
+            "error[GC016]: path lock violation — {} has no category parent",
+            target.display()
+        );
+        return Err(RC_SEVERE);
+    };
+    let cat_meta = fs::symlink_metadata(cat_dir).map_err(|e| {
+        eprintln!(
+            "error[GC014]: cannot stat category {}: {}",
+            cat_dir.display(),
+            e
+        );
+        RC_SEVERE
+    })?;
+    if cat_meta.file_type().is_symlink() || !cat_meta.is_dir() {
+        eprintln!(
+            "error[GC015]: path lock rejected symlinked or non-directory category: {}",
+            cat_dir.display()
+        );
+        return Err(RC_SEVERE);
+    }
+    let cat_allowed = cat_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| crate::scanner::SCAN_CATEGORIES.contains(&n));
+    if !cat_allowed {
+        eprintln!(
+            "error[GC016]: path lock violation — {} is not an allowed ~/Library category",
+            cat_dir.display()
+        );
+        return Err(RC_SEVERE);
+    }
+
+    // 3. Reject symlinks on the target BEFORE canonicalization
     let meta = fs::symlink_metadata(target).map_err(|e| {
         eprintln!("error[GC014]: cannot stat target {}: {}", target.display(), e);
         RC_SEVERE
@@ -96,13 +150,17 @@ pub fn step_4200_canonical_path_lock(target: &Path, home_dir: &Path) -> Result<P
         return Err(RC_SEVERE);
     }
 
-    // 2. Resolve canonical paths for both target and allowed Library jail
-    let canon_library = fs::canonicalize(home_dir.join("Library")).map_err(|_| RC_SEVERE)?;
+    // 4. Resolve canonical paths for Library, category, and target
+    let canon_library = fs::canonicalize(&library_dir).map_err(|_| RC_SEVERE)?;
+    let canon_cat = fs::canonicalize(cat_dir).map_err(|_| RC_SEVERE)?;
     let canon_target = fs::canonicalize(target).map_err(|_| RC_SEVERE)?;
     let self_state = canon_library.join("Application Support").join("tgc");
 
-    // 3. Enforce strict containment (never Library itself, never outside Library, never self)
-    let inside_library = canon_target.starts_with(&canon_library) && canon_target != canon_library;
+    // 5. Enforce strict containment (direct child of allowed category, never self)
+    let valid_cat = canon_cat.parent() == Some(canon_library.as_path());
+    let inside_cat = canon_target.parent() == Some(canon_cat.as_path());
+    let inside_library =
+        valid_cat && inside_cat && canon_target.starts_with(&canon_library) && canon_target != canon_library;
     let is_self = canon_target == self_state || canon_target.starts_with(&self_state);
 
     if !inside_library || is_self {
@@ -117,8 +175,25 @@ pub fn step_4200_canonical_path_lock(target: &Path, home_dir: &Path) -> Result<P
 }
 
 /// STEP 4210: CANONICAL TRASH PATH LOCK
-/// Guarantees a purge target is NOT a symlink and resolves strictly inside `~/.tgc_trash/`.
+/// Guarantees `trash_dir`, intermediate ancestors, and the purge target are NOT
+/// symlinks and resolve strictly inside `~/.tgc_trash/`.
 pub fn step_4210_canonical_trash_lock(target: &Path, trash_dir: &Path) -> Result<PathBuf, u8> {
+    let trash_meta = fs::symlink_metadata(trash_dir).map_err(|e| {
+        eprintln!(
+            "error[GC021]: cannot stat trash dir {}: {}",
+            trash_dir.display(),
+            e
+        );
+        RC_SEVERE
+    })?;
+    if trash_meta.file_type().is_symlink() || !trash_meta.is_dir() {
+        eprintln!(
+            "error[GC022]: trash lock rejected symlinked or non-directory trash root: {}",
+            trash_dir.display()
+        );
+        return Err(RC_SEVERE);
+    }
+
     let meta = fs::symlink_metadata(target).map_err(|e| {
         eprintln!(
             "error[GC021]: cannot stat trash target {}: {}",
@@ -134,6 +209,26 @@ pub fn step_4210_canonical_trash_lock(target: &Path, trash_dir: &Path) -> Result
             target.display()
         );
         return Err(RC_SEVERE);
+    }
+
+    if let Ok(rel) = target.strip_prefix(trash_dir) {
+        let mut cur = trash_dir.to_path_buf();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(part) => {
+                    cur.push(part);
+                    let cm = fs::symlink_metadata(&cur).map_err(|_| RC_SEVERE)?;
+                    if cm.file_type().is_symlink() {
+                        eprintln!(
+                            "error[GC022]: trash lock rejected symlink ancestor: {}",
+                            cur.display()
+                        );
+                        return Err(RC_SEVERE);
+                    }
+                }
+                _ => return Err(RC_SEVERE),
+            }
+        }
     }
 
     let canon_trash = fs::canonicalize(trash_dir).map_err(|_| RC_SEVERE)?;
@@ -232,6 +327,56 @@ mod tests {
             Err(RC_SEVERE)
         );
         assert_eq!(step_4200_canonical_path_lock(&link, &base), Err(RC_SEVERE));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_locks_reject_symlinked_library_category_and_trash_roots() {
+        let base = std::env::temp_dir().join(format!("tgc_guard_symlink_roots_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // Case 1: ~/Library/Caches is a symlink to ~/Library/Keychains (inside Library, but un-scanned!)
+        let home1 = base.join("home1");
+        let keychains = home1.join("Library/Keychains");
+        let keychain_item = keychains.join("login.keychain-db");
+        fs::create_dir_all(&keychains).unwrap();
+        fs::write(&keychain_item, b"secret-keychain").unwrap();
+        symlink(&keychains, home1.join("Library/Caches")).unwrap();
+
+        assert_eq!(
+            step_4200_canonical_path_lock(&home1.join("Library/Caches/login.keychain-db"), &home1),
+            Err(RC_SEVERE),
+            "symlinked category pointing to ~/Library/Keychains must abort RC=12"
+        );
+
+        // Case 2: ~/Library itself is a symlink to an external directory
+        let home2 = base.join("home2");
+        let external = base.join("external_docs");
+        fs::create_dir_all(&home2).unwrap();
+        fs::create_dir_all(external.join("Caches/com.victim.app")).unwrap();
+        symlink(&external, home2.join("Library")).unwrap();
+
+        assert_eq!(
+            step_4200_canonical_path_lock(&home2.join("Library/Caches/com.victim.app"), &home2),
+            Err(RC_SEVERE),
+            "symlinked ~/Library root must abort RC=12"
+        );
+
+        // Case 3: ~/.tgc_trash itself is a symlink to an external directory
+        let trash_link = base.join("symlinked_trash");
+        let real_victim = base.join("victim_dir");
+        fs::create_dir_all(&real_victim).unwrap();
+        let victim_file = real_victim.join("1000_important.tar.gz");
+        fs::write(&victim_file, b"keep").unwrap();
+        symlink(&real_victim, &trash_link).unwrap();
+
+        assert_eq!(
+            step_4210_canonical_trash_lock(&trash_link.join("1000_important.tar.gz"), &trash_link),
+            Err(RC_SEVERE),
+            "symlinked ~/.tgc_trash root must abort RC=12"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

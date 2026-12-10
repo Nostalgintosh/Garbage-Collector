@@ -10,7 +10,7 @@
 > TGC is available under your choice of MIT or Apache 2.0. Both permit private and commercial use and closed-source distribution, subject to the terms of the chosen license.
 
 # BRIEF — Baseline Rights, Intent, & Explanation File
-**Release Version:** [`y2026.2 SV v0.2.0`](https://github.com/Nostalgintosh/Garbage-Collector/tree/v0.2.0)  
+**Release Version:** [`y2026.5 SV v0.2.3`](https://github.com/Nostalgintosh/Garbage-Collector/tree/v0.2.3)  
 **Project:** The Garbage Collector (tgc)  
 **Copyright:** Copyright (c) 2026 Nostalgintosh  
 **Available License Tracks:** `MIT` | `Apache-2.0`  
@@ -126,3 +126,11 @@ The release version update introduces no new dependencies, tools, or third-party
 - The governing MIT and Apache 2.0 texts and Cargo license expression continue to apply.
 
 - The three listings display structured scan, ledger, and ignore-file data. Library Check uses the existing structured scan results and macOS system calls to resolve account names and format modification times. The dry run shares the CLI's ownership checks, reconciliation, and safety gates.
+
+### y2026.5 SV v0.2.3
+
+#### Daily bounty security & reliability hardening (2026-12-10)
+
+- Reviewed `TGC-GUARD` (`src/guard.rs`), `TGC-SCANNER` (`src/scanner.rs`), `TGC-ROOTS` (`src/roots.rs`), `TGC-LEDGER` (`src/ledger.rs`), `TGC-SWEEPER` (`src/sweeper.rs`), `TGC-RESTORE` (`src/restore.rs`), `TGC-BACKUP` (`src/backup.rs`), `TGC-CLI` (`src/cli.rs`), `TGC-MAC` (`src/main.rs`), and `TGC-TUI` (`src/tui.rs`), along with regression tests on branch `bounty/daily-2026-12-10` (documented in [`docs/audits/2026-12-10-bounty-report.md`](docs/audits/2026-12-10-bounty-report.md)).
+- The update uses original Rust code and the Rust standard library only, invoking existing macOS platform utilities (`/usr/bin/tar`, `/usr/sbin/lsof`, `/usr/bin/plutil`, `/bin/stty`). Zero external crates, bundled tools, or third-party assets were added.
+- The governing `MIT` and `Apache-2.0` license texts in `/licenses/` and the `MIT OR Apache-2.0` Cargo license expression continue to apply without modification.
