@@ -1,12 +1,12 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-CLI
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.7 SV v0.2.5
 //!   REMARKS:      ZERO-DEPENDENCY `std::env::args` PARM PARSER.
 //!
 //! DATA DIVISION.
 //!   WORKING-STORAGE SECTION.
-//!     01 WS-VERSION   PIC X(17) VALUE "y2026.2 SV v0.2.0".
+//!     01 WS-VERSION   PIC X(17) VALUE "y2026.7 SV v0.2.5".
 //!     01 WS-COMMAND   (CHECK | STATUS | SWEEP | PROTECT | RESTORE | PURGE | HELP | VERSION).
 //!
 //! PROCEDURE DIVISION.
@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-pub const VERSION: &str = "y2026.2 SV v0.2.0";
+pub const VERSION: &str = "y2026.7 SV v0.2.5";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cli {
@@ -294,13 +294,18 @@ fn parse_protect(args: &[String]) -> Result<Command, CliError> {
     let mut target: Option<String> = None;
     let mut remove = false;
     let mut list = false;
+    let mut after_double_dash = false;
 
     for arg in args {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
         match arg.as_str() {
-            "--remove" | "-r" => remove = true,
-            "--list" | "-l" => list = true,
-            "-h" | "--help" => return Ok(Command::Help),
-            other if other.starts_with('-') => {
+            "--remove" | "-r" if !after_double_dash => remove = true,
+            "--list" | "-l" if !after_double_dash => list = true,
+            "-h" | "--help" if !after_double_dash => return Ok(Command::Help),
+            other if !after_double_dash && other.starts_with('-') => {
                 return Err(CliError::new(
                     format!("unexpected flag `{other}` for `tgc protect`"),
                     Some("usage: tgc protect <target> [--remove] | tgc protect --list".to_string()),
@@ -334,10 +339,15 @@ fn parse_protect(args: &[String]) -> Result<Command, CliError> {
 
 fn parse_restore(args: &[String]) -> Result<Command, CliError> {
     let mut target: Option<String> = None;
+    let mut after_double_dash = false;
     for arg in args {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
         match arg.as_str() {
-            "-h" | "--help" => return Ok(Command::Help),
-            other if other.starts_with('-') => {
+            "-h" | "--help" if !after_double_dash => return Ok(Command::Help),
+            other if !after_double_dash && other.starts_with('-') => {
                 return Err(CliError::new(
                     format!("unexpected flag `{other}` for `tgc restore`"),
                     Some("usage: tgc restore <path-or-identifier>".to_string()),
@@ -557,5 +567,26 @@ mod tests {
         let cli = parse_args(&s(&["--ledger", "/tmp/test.dat", "status", "-v"])).unwrap();
         assert_eq!(cli.ledger_path, Some(PathBuf::from("/tmp/test.dat")));
         assert_eq!(cli.command, Command::Status { verbose: true });
+    }
+
+    #[test]
+    fn protect_and_restore_support_double_dash_for_leading_dash_targets() {
+        let p = parse_args(&s(&["protect", "--", "-leading-dash"])).unwrap();
+        assert_eq!(
+            p.command,
+            Command::Protect {
+                target: Some("-leading-dash".to_string()),
+                remove: false,
+                list: false
+            }
+        );
+
+        let r = parse_args(&s(&["restore", "--", "-leading-dash"])).unwrap();
+        assert_eq!(
+            r.command,
+            Command::Restore {
+                target: "-leading-dash".to_string()
+            }
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-LEDGER
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.7 SV v0.2.5
 //!   REMARKS:      FIXED-WIDTH FLAT-FILE LEDGER (`ledger.dat`),
 //!                 IGNORE LIST (`ignore.dat`), AND 30-DAY TTL ENGINE.
 //!
@@ -204,19 +204,19 @@ impl LedgerRecord {
             });
         }
 
-        let orphaned_epoch = fixed_head[2..12].parse::<u64>().map_err(|_| {
+        let orphaned_epoch = parse_ascii_u64(&fixed_head[2..12]).ok_or_else(|| {
             LedgerError::Corrupted {
                 line: line_no,
                 detail: "invalid PIC 9(10) orphaned_epoch".to_string(),
             }
         })?;
-        let last_seen_epoch = fixed_head[13..23].parse::<u64>().map_err(|_| {
+        let last_seen_epoch = parse_ascii_u64(&fixed_head[13..23]).ok_or_else(|| {
             LedgerError::Corrupted {
                 line: line_no,
                 detail: "invalid PIC 9(10) last_seen_epoch".to_string(),
             }
         })?;
-        let size_bytes = fixed_head[24..39].parse::<u64>().map_err(|_| {
+        let size_bytes = parse_ascii_u64(&fixed_head[24..39]).ok_or_else(|| {
             LedgerError::Corrupted {
                 line: line_no,
                 detail: "invalid PIC 9(15) size_bytes".to_string(),
@@ -448,7 +448,19 @@ impl Ledger {
     }
 
     pub fn unprotect(&mut self, target: &str) -> bool {
-        self.protected.remove(target).is_some()
+        if self.protected.remove(target).is_some() {
+            return true;
+        }
+        let target_norm = target.trim_end_matches('/');
+        let key_match = self
+            .protected
+            .keys()
+            .find(|k| k.trim_end_matches('/') == target_norm)
+            .cloned();
+        if let Some(key) = key_match {
+            return self.protected.remove(&key).is_some();
+        }
+        false
     }
 
     /// 5000-REORG-LEDGER (VSAM-style dataset reorganization)
@@ -538,6 +550,13 @@ impl Ledger {
 
         report
     }
+}
+
+pub fn parse_ascii_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
 }
 
 pub fn now_epoch_secs() -> u64 {
@@ -766,5 +785,23 @@ mod tests {
         assert_eq!(kept.size_bytes, 1024);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rejects_plus_prefixed_pic9_and_unprotects_trailing_slash() {
+        let plus_line = format!(
+            "Q +000001000 0000001000 000000000000128 {:<64} | /Users/test/Library/Caches/foo",
+            "foo"
+        );
+        assert!(matches!(
+            LedgerRecord::from_fixed_line(&plus_line, 2),
+            Err(LedgerError::Corrupted { line: 2, .. })
+        ));
+
+        let mut ledger = Ledger::default();
+        let home = PathBuf::from("/Users/test");
+        ledger.protect("~/Library/Caches/com.example.foo/".into(), 1000, &home);
+        assert!(ledger.unprotect("~/Library/Caches/com.example.foo"));
+        assert!(ledger.protected.is_empty());
     }
 }

@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-BACKUP
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.7 SV v0.2.5
 //!   PURPOSE:      ZERO-CRATE GOOGLE DRIVE BACKUP GATE BEFORE DELETION.
 //!
 //! ENVIRONMENT DIVISION.
@@ -21,7 +21,7 @@
 //! ======================================================================
 
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -50,10 +50,27 @@ pub fn step_4350_backup_to_gdrive(
     // Method 1: Native macOS Google Drive for Desktop mount
     if let Some(gdrive_dir) = find_macos_gdrive_mount(home_dir) {
         let dest_dir = gdrive_dir.join("My Drive").join(BACKUP_SUBDIR);
-        fs::create_dir_all(&dest_dir).map_err(|e| {
-            eprintln!("error[GC030]: cannot create Google Drive folder: {}", e);
-            RC_SEVERE
-        })?;
+        match fs::symlink_metadata(&dest_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    eprintln!(
+                        "error[GC030]: refusing to write backups through symlinked or non-directory {}",
+                        dest_dir.display()
+                    );
+                    return Err(RC_SEVERE);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::create_dir_all(&dest_dir).map_err(|e| {
+                    eprintln!("error[GC030]: cannot create Google Drive folder: {}", e);
+                    RC_SEVERE
+                })?;
+            }
+            Err(err) => {
+                eprintln!("error[GC030]: cannot stat Google Drive folder: {}", err);
+                return Err(RC_SEVERE);
+            }
+        }
 
         let file_name = archive_path.file_name().ok_or(RC_SEVERE)?;
         let dest_file = dest_dir.join(file_name);
@@ -62,6 +79,9 @@ pub fn step_4350_backup_to_gdrive(
             eprintln!("error[GC031]: Google Drive copy failed: {}", e);
             RC_SEVERE
         })?;
+        if let Ok(f) = File::open(&dest_file) {
+            let _ = f.sync_all();
+        }
 
         if copied_bytes != expected_bytes {
             eprintln!(
@@ -198,6 +218,29 @@ mod tests {
 
         let res = step_4350_backup_to_gdrive(&archive, &base, None);
         assert_eq!(res, Err(RC_SEVERE));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aborts_rc_12_if_tgc_backups_subdir_is_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("tgc_backup_dir_link_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let my_drive = base.join("Library/CloudStorage/GoogleDrive-example/My Drive");
+        let outside = base.join("outside_trap");
+        fs::create_dir_all(&my_drive).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, my_drive.join(BACKUP_SUBDIR)).unwrap();
+
+        let archive = base.join("1764718800_app.tar.gz");
+        fs::write(&archive, b"archive-bytes").unwrap();
+
+        assert_eq!(step_4350_backup_to_gdrive(&archive, &base, None), Err(RC_SEVERE));
+        assert!(!outside.join("1764718800_app.tar.gz").exists());
 
         let _ = fs::remove_dir_all(&base);
     }
