@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-DIAG
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.6 SV v0.2.4
 //!   REMARKS:      RUSTC-STYLE DIAGNOSTICS & `SYSPRINT` BATCH SUMMARY TABLE.
 //!
 //! DATA DIVISION.
@@ -136,7 +136,8 @@ impl Printer {
             return;
         }
         let padded = format!("{verb:>12}");
-        println!("{} {}", self.green_bold(&padded), detail);
+        let clean = sanitize_terminal_text(detail);
+        println!("{} {}", self.green_bold(&padded), clean);
     }
 
     pub fn status_warn(&self, verb: &str, detail: &str) {
@@ -144,7 +145,8 @@ impl Printer {
             return;
         }
         let padded = format!("{verb:>12}");
-        println!("{} {}", self.yellow_bold(&padded), detail);
+        let clean = sanitize_terminal_text(detail);
+        println!("{} {}", self.yellow_bold(&padded), clean);
     }
 
     /// 1000-EMIT-DIAGNOSTIC
@@ -171,6 +173,7 @@ impl Printer {
             Level::Info => self.green_bold("info"),
         };
 
+        let clean_msg = sanitize_terminal_text(&diag.message);
         if let Some(code) = diag.code {
             let code_str = match diag.level {
                 Level::Error => self.red_bold(&format!("[{code}]")),
@@ -181,10 +184,10 @@ impl Printer {
                 "{}{}: {}\n",
                 colored_label,
                 code_str,
-                self.bold(&diag.message)
+                self.bold(&clean_msg)
             ));
         } else {
-            buf.push_str(&format!("{}: {}\n", colored_label, self.bold(&diag.message)));
+            buf.push_str(&format!("{}: {}\n", colored_label, self.bold(&clean_msg)));
         }
 
         let arrow = self.blue_bold("-->");
@@ -192,7 +195,8 @@ impl Printer {
         let eq = self.blue_bold("=");
 
         if let Some(loc) = &diag.location {
-            buf.push_str(&format!("  {arrow} {loc}\n"));
+            let clean_loc = sanitize_terminal_text(loc);
+            buf.push_str(&format!("  {arrow} {clean_loc}\n"));
         }
 
         if !diag.notes.is_empty() || !diag.helps.is_empty() {
@@ -200,10 +204,12 @@ impl Printer {
                 buf.push_str(&format!("   {pipe}\n"));
             }
             for note in &diag.notes {
-                buf.push_str(&format!("   {eq} {}: {note}\n", self.bold("note")));
+                let clean_note = sanitize_terminal_text(note);
+                buf.push_str(&format!("   {eq} {}: {clean_note}\n", self.bold("note")));
             }
             for help in &diag.helps {
-                buf.push_str(&format!("   {eq} {}: {help}\n", self.cyan_bold("help")));
+                let clean_help = sanitize_terminal_text(help);
+                buf.push_str(&format!("   {eq} {}: {clean_help}\n", self.cyan_bold("help")));
             }
         }
 
@@ -350,6 +356,23 @@ pub fn shorten_home(path: &Path, home: &Path) -> String {
     }
 }
 
+/// Escapes C0 and C1 control characters (including ANSI ESC, BEL, CR, and 8-bit CSI)
+/// so untrusted filesystem paths or bundle IDs cannot inject terminal escape sequences.
+pub fn sanitize_terminal_text(text: &str) -> String {
+    if !text.chars().any(char::is_control) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,5 +425,22 @@ mod tests {
         assert!(table.contains("FINAL CONDITION CODE (RC)"));
         assert!(table.contains("2291"));
         assert!(table.contains("04"));
+    }
+
+    #[test]
+    fn render_escapes_terminal_control_and_ansi_sequences() {
+        let p = Printer::plain();
+        let d = Diagnostic::warning("found \x1b[31mspoofed\x1b[0m\r\nline")
+            .code("W0101")
+            .location("~/Library/Caches/com.evil.\x1b]52;c;AAAA\x07\u{009b}2J")
+            .note("id `bad\x1b[1A\x1b[2K`")
+            .help("run `tgc protect \"bad\x07\"`");
+        let rendered = p.render(&d);
+        assert!(!rendered.contains('\x1b'), "raw ESC must never reach stdout/stderr");
+        assert!(!rendered.contains('\x07'), "raw BEL must never reach stdout/stderr");
+        assert!(!rendered.contains('\r'), "raw CR must never reach stdout/stderr");
+        assert!(!rendered.contains('\u{009b}'), "raw 8-bit CSI must never reach stdout/stderr");
+        assert!(rendered.contains("\\u{1b}"));
+        assert!(rendered.contains("\\u{7}"));
     }
 }

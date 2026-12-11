@@ -1,12 +1,12 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-CLI
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.6 SV v0.2.4
 //!   REMARKS:      ZERO-DEPENDENCY `std::env::args` PARM PARSER.
 //!
 //! DATA DIVISION.
 //!   WORKING-STORAGE SECTION.
-//!     01 WS-VERSION   PIC X(17) VALUE "y2026.2 SV v0.2.0".
+//!     01 WS-VERSION   PIC X(17) VALUE "y2026.6 SV v0.2.4".
 //!     01 WS-COMMAND   (CHECK | STATUS | SWEEP | PROTECT | RESTORE | PURGE | HELP | VERSION).
 //!
 //! PROCEDURE DIVISION.
@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-pub const VERSION: &str = "y2026.2 SV v0.2.0";
+pub const VERSION: &str = "y2026.6 SV v0.2.4";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cli {
@@ -318,6 +318,13 @@ fn parse_protect(args: &[String]) -> Result<Command, CliError> {
         }
     }
 
+    if list && (remove || target.is_some()) {
+        return Err(CliError::new(
+            "`--list` cannot be combined with `--remove` or a `<target>`",
+            Some("usage: tgc protect <target> [--remove] | tgc protect --list".to_string()),
+        ));
+    }
+
     if !list && target.is_none() {
         return Err(CliError::new(
             "`tgc protect` requires a <target> or `--list`",
@@ -541,6 +548,8 @@ mod tests {
     #[test]
     fn protect_requires_target_or_list() {
         assert!(parse_args(&s(&["protect"])).is_err());
+        assert!(parse_args(&s(&["protect", "--list", "com.example.app"])).is_err());
+        assert!(parse_args(&s(&["protect", "--list", "--remove"])).is_err());
         let list = parse_args(&s(&["protect", "--list"])).unwrap();
         assert_eq!(
             list.command,

@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SCANNER
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.6 SV v0.2.4
 //!   REMARKS:      ~/Library WALKER & MACOS SYSTEM SAFELIST FILTER.
 //!
 //! ENVIRONMENT DIVISION.
@@ -57,6 +57,7 @@ pub struct ScanSummary {
     pub owned_count: usize,
     pub safelisted_count: usize,
     pub protected_count: usize,
+    pub skipped_categories: Vec<PathBuf>,
     pub partial_errors: Vec<(PathBuf, String)>,
 }
 
@@ -71,6 +72,7 @@ pub fn scan_library(home: &Path, owners: &OwnerIndex, ledger: &Ledger) -> ScanSu
             Ok(e) => e,
             Err(err) => {
                 if err.kind() == ErrorKind::PermissionDenied {
+                    summary.skipped_categories.push(cat_dir.clone());
                     summary
                         .partial_errors
                         .push((cat_dir, format!("permission denied: {err}")));
@@ -341,5 +343,29 @@ mod tests {
         assert!(!is_safelisted("PHTPhenotype"));
         assert!(!is_safelisted("com.deleted.vaporware"));
         assert!(!is_safelisted("Vaporware"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_library_records_unreadable_category_in_skipped_categories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("tgc_scan_perm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let containers = base.join("Library/Containers");
+        fs::create_dir_all(&containers).unwrap();
+        fs::set_permissions(&containers, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let owners = OwnerIndex::default();
+        let ledger = Ledger::default();
+        let summary = scan_library(&base, &owners, &ledger);
+
+        let _ = fs::set_permissions(&containers, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&base);
+
+        assert!(
+            summary.skipped_categories.contains(&containers),
+            "PermissionDenied category must be recorded in skipped_categories to protect ledger TTLs"
+        );
     }
 }

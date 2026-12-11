@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-MAC
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.6 SV v0.2.4
 //!   DATE-WRITTEN: 2026-12-02
 //!   REMARKS:      THE GARBAGE COLLECTOR (TGC) — MACOS EDITION.
 //!                 TREATS ~/Library METADATA LIKE RUST OWNERSHIP WITH A
@@ -55,7 +55,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use cli::{Command, VERSION};
-use diag::{format_bytes, format_duration, shorten_home, Diagnostic, Printer, SysprintSummary};
+use diag::{
+    format_bytes, format_duration, sanitize_terminal_text, shorten_home, Diagnostic, Printer,
+    SysprintSummary,
+};
 use jcl::{Cond, Dd, Disp, Job, Step, RC_OK, RC_PARTIAL_ERR, RC_SEVERE_ERR, RC_WARNING};
 use ledger::{now_epoch_secs, FileDescriptors, Ledger, ReconcileReport, DROP_TTL_SECS};
 use roots::OwnerIndex;
@@ -335,10 +338,23 @@ fn submit_sweep_job(
                 if s.ledger.quarantined.is_empty() {
                     return RC_OK;
                 }
-                match guard::step_1900_verify_root_floor(s.owners.app_bundle_count, printer) {
-                    Ok(()) => RC_OK,
-                    Err(rc) => rc,
+                if let Err(rc) =
+                    guard::step_1900_verify_root_floor(s.owners.app_bundle_count, printer)
+                {
+                    return rc;
                 }
+                if execute && !force && s.owners.app_root_errors > 0 {
+                    printer.emit(
+                        &Diagnostic::error(format!(
+                            "refusing to sweep with incomplete .app owner index ({} unreadable app root or Info.plist error(s))",
+                            s.owners.app_root_errors
+                        ))
+                        .code("E0109")
+                        .help("inspect unreadable app bundles with `tgc check --verbose`, or pass `--force` if intentional"),
+                    );
+                    return RC_SEVERE_ERR;
+                }
+                RC_OK
             })
             .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
         )
@@ -480,11 +496,12 @@ fn step_0000_load_ledger(state: &mut JobState, printer: &Printer) -> u8 {
 
     if let Err(err) = state.ledger.load_ignore_file(&state.fds.ignore_file) {
         printer.emit(
-            &Diagnostic::warning(format!("could not read FD IGNORE-FILE: {err}"))
-                .code("W0100")
-                .location(shorten_home(&state.fds.ignore_file, &state.home)),
+            &Diagnostic::error(format!("failed to load FD IGNORE-FILE: {err}"))
+                .code("E0102")
+                .location(shorten_home(&state.fds.ignore_file, &state.home))
+                .help("fix permissions or UTF-8 encoding on ignore.dat so protected paths are never skipped"),
         );
-        return RC_PARTIAL_ERR;
+        return RC_SEVERE_ERR;
     }
 
     RC_OK
@@ -548,7 +565,11 @@ fn reconcile_check(state: &mut JobState) -> u8 {
         .map(|d| (d.path.clone(), d.identifier.clone(), d.size_bytes))
         .collect();
 
-    state.reconcile = state.ledger.reconcile(state.now, &dangling_tuples);
+    state.reconcile = state.ledger.reconcile_preserving(
+        state.now,
+        &dangling_tuples,
+        &state.scan.skipped_categories,
+    );
     state.sysprint.orphans_tracked = state.ledger.quarantined.len();
 
     if state.scan.dangling.is_empty() {
@@ -941,7 +962,11 @@ fn step_5000_report_status(state: &mut JobState, verbose: bool, printer: &Printe
 
     if !state.ledger.protected.is_empty() {
         for entry in state.ledger.protected.values() {
-            println!("  [{}]  {}", printer.green_bold("P"), entry.identifier);
+            println!(
+                "  [{}]  {}",
+                printer.green_bold("P"),
+                sanitize_terminal_text(&entry.identifier)
+            );
         }
     }
 
@@ -969,7 +994,7 @@ fn step_5000_report_status(state: &mut JobState, verbose: bool, printer: &Printe
         println!(
             "  [{status_label}] {:>9}  {}",
             format_bytes(entry.size_bytes),
-            shorten_home(&entry.path, &state.home)
+            sanitize_terminal_text(&shorten_home(&entry.path, &state.home))
         );
     }
 
@@ -1010,10 +1035,10 @@ fn step_6000_manage_protect(
             );
         } else {
             for entry in state.ledger.protected.values() {
-                println!("  [P]  'static  {}", entry.identifier);
+                println!("  [P]  'static  {}", sanitize_terminal_text(&entry.identifier));
             }
             for rule in &state.ledger.external_ignores {
-                println!("  [P]  ignore   {rule}");
+                println!("  [P]  ignore   {}", sanitize_terminal_text(rule));
             }
         }
         return RC_OK;
@@ -1142,4 +1167,47 @@ fn step_8000_purge_trash(state: &mut JobState, opts: PurgeOptions, printer: &Pri
 fn step_9000_emit_sysprint(printer: &Printer, summary: &SysprintSummary) -> ExitCode {
     printer.emit_sysprint(summary);
     ExitCode::from(summary.final_rc)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn unreadable_ignore_file_aborts_rc_12_and_blocks_sweep() {
+        let base = std::env::temp_dir().join(format!("tgc_ignore_fail_closed_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let target = base.join("Library/Caches/com.protected.in.ignore");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("data.bin"), b"precious").unwrap();
+
+        let mut state = JobState::init(base.clone(), None);
+        state.now = 1000 + DROP_TTL_SECS;
+        state.ledger.reconcile(
+            1000,
+            &[(target.clone(), "com.protected.in.ignore".into(), 8)],
+        );
+        state.ledger.save(&state.fds.ledger_file).unwrap();
+
+        // Write invalid UTF-8 bytes to ignore.dat so load_ignore_file fails deterministically
+        fs::write(&state.fds.ignore_file, [0xff, 0xfe, 0x00]).unwrap();
+
+        let printer = Printer::plain();
+        let rc = step_0000_load_ledger(&mut state, &printer);
+        assert_eq!(
+            rc, RC_SEVERE_ERR,
+            "unreadable ignore.dat must fail closed with RC=12"
+        );
+
+        // Verify full sweep job bypasses STEP4000 and leaves target completely untouched
+        let mut sweep_state = JobState::init(base.clone(), None);
+        sweep_state.now = 1000 + DROP_TTL_SECS;
+        let _ = submit_sweep_job(&mut sweep_state, true, true, false, None, false, &printer);
+        assert_eq!(sweep_state.sysprint.final_rc, RC_SEVERE_ERR);
+        assert!(target.join("data.bin").exists(), "target must remain untouched");
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

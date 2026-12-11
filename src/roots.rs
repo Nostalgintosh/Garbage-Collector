@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-ROOTS
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.6 SV v0.2.4
 //!   REMARKS:      MACOS `.app` BUNDLE (BOUNDED DEPTH-3, D_TYPE PRUNED)
 //!                 & `$PATH` ACTIVE OWNER INDEXER.
 //!
@@ -58,6 +58,7 @@ pub struct OwnerIndex {
     indexing_system: bool,
     pub app_bundle_count: usize,
     pub cli_binary_count: usize,
+    pub app_root_errors: usize,
     pub partial_errors: Vec<(PathBuf, String)>,
 }
 
@@ -153,6 +154,7 @@ impl OwnerIndex {
             Ok(e) => e,
             Err(err) => {
                 if err.kind() == ErrorKind::PermissionDenied {
+                    self.app_root_errors += 1;
                     self.partial_errors
                         .push((dir.to_path_buf(), format!("permission denied: {err}")));
                 }
@@ -239,6 +241,7 @@ impl OwnerIndex {
                 }
             }
             Err(reason) => {
+                self.app_root_errors += 1;
                 self.partial_errors.push((plist_path, reason));
             }
         }
@@ -250,6 +253,7 @@ impl OwnerIndex {
             Ok(e) => e,
             Err(err) => {
                 if err.kind() == ErrorKind::PermissionDenied {
+                    self.app_root_errors += 1;
                     self.partial_errors
                         .push((dir.to_path_buf(), format!("permission denied: {err}")));
                 }
@@ -323,8 +327,13 @@ impl OwnerIndex {
         if !is_dir {
             return false;
         }
-        let Ok(children) = fs::read_dir(path) else {
-            return false;
+        let children = match fs::read_dir(path) {
+            Ok(c) => c,
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                // Unreadable vendor directory: err toward keeping rather than quarantining.
+                return true;
+            }
+            Err(_) => return false,
         };
         children
             .flatten()
@@ -819,6 +828,20 @@ mod tests {
 
         assert!(idx.owns_path(&toge));
         assert!(!idx.owns_path(&dead), "generic children must not shield a dead app folder");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = base.join("LockedVendor");
+            fs::create_dir_all(&locked).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let owned = idx.owns_path(&locked);
+            let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+            assert!(
+                owned,
+                "unreadable vendor folder (PermissionDenied) must err toward keeping"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

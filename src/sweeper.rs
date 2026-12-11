@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SWEEPER
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.6 SV v0.2.4
 //!   REMARKS:      ARCHIVE-BEFORE-PURGE (`.tar.gz` COMPACTION VIA NATIVE
 //!                 `/usr/bin/tar`), GOOGLE DRIVE BACKUP GATE (`step_4350`),
 //!                 FLAT `~/.tgc_trash/manifest.dat`, TWO-TIER 7-DAY PURGE,
@@ -96,10 +96,20 @@ pub fn step_4300_compact_and_drop(
 ) -> Result<(String, u64), u8> {
     fs::create_dir_all(trash_dir).map_err(|_| guard::RC_SEVERE)?;
 
-    let name = locked_target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("orphan");
+    let Some(name) = locked_target.file_name().and_then(|n| n.to_str()) else {
+        eprintln!(
+            "error[GC017]: target has missing or non-UTF-8 file name: {}",
+            locked_target.display()
+        );
+        return Err(guard::RC_SEVERE);
+    };
+    if name.is_empty() || name == "." || name == ".." {
+        eprintln!(
+            "error[GC017]: invalid target file name: {}",
+            locked_target.display()
+        );
+        return Err(guard::RC_SEVERE);
+    }
     let parent_dir = locked_target.parent().ok_or(guard::RC_SEVERE)?;
 
     // Choose collision-free `<timestamp>_<name>.tar.gz` filename inside trash_dir
@@ -897,6 +907,30 @@ mod tests {
         );
         assert_eq!(due.staged.len(), 1);
         assert!(!target.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compact_rejects_missing_or_non_utf8_filename_without_orphan_fallback() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = std::env::temp_dir().join(format!("tgc_nonutf8_compact_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let trash = base.join(".tgc_trash");
+        let parent = base.join("Library/Caches");
+        fs::create_dir_all(&parent).unwrap();
+        // Plant a sibling literally named "orphan" to verify we never fall back to it
+        fs::create_dir_all(parent.join("orphan")).unwrap();
+
+        let bad_target = parent.join(OsStr::from_bytes(b"bad_\xff_name"));
+        let res = step_4300_compact_and_drop(&bad_target, &trash, &base, 1_764_718_800, false, None);
+        assert_eq!(res, Err(RC_SEVERE));
+        assert!(
+            !trash.join("1764718800_orphan.tar.gz").exists(),
+            "must never silently archive sibling `orphan` when file_name() is non-UTF-8"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
