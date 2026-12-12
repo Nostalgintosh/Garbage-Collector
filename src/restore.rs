@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-RESTORE
-//!   VERSION:      y2026.4 SV v0.2.2
+//!   VERSION:      y2026.5 SV v0.2.3
 //!   PURPOSE:      UNPACK COMPACTED `.tar.gz` ARCHIVES FROM `~/.tgc_trash`
 //!                 USING FLAT `manifest.dat` AND PIN AS `P` (PROTECTED).
 //!
@@ -24,14 +24,14 @@
 //!   step_5100_mark_protected()
 //! ======================================================================
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use crate::guard;
-use crate::ledger::{now_epoch_secs, Ledger};
-use crate::sweeper;
+use crate::ledger::{now_epoch_secs, write_atomic_checked, Ledger};
+use crate::sweeper::{self, sanitize_audit_field};
 
 // =========================================================================
 // DATA DIVISION — WORKING-STORAGE SECTION
@@ -59,6 +59,15 @@ pub fn step_5000_restore_archive(
         return Err(RC_WARN_OR_SKIP);
     }
     let manifest_path = trash_dir.join("manifest.dat");
+    if let Ok(meta) = fs::symlink_metadata(&manifest_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            eprintln!(
+                "error[GC020]: refusing to read symlinked or non-regular manifest at {}",
+                manifest_path.display()
+            );
+            return Err(RC_SEVERE);
+        }
+    }
     let raw_manifest = fs::read_to_string(&manifest_path).map_err(|_| {
         eprintln!(
             "error[GC020]: cannot read trash manifest at {}",
@@ -216,20 +225,12 @@ pub fn step_5000_restore_archive(
     // STEP 5100: Mark restored path as 'P' (Protected) in fixed-width ledger.dat
     step_5100_mark_protected(ledger_path, &orig_path, home_dir)?;
 
-    // Clean up unpacked archive and rewrite manifest.dat atomically with fsync
     let _ = fs::remove_file(&locked_archive);
-    let tmp_manifest = trash_dir.join("manifest.dat.tmp");
     let mut out = remaining_lines.join("\n");
     if !out.is_empty() {
         out.push('\n');
     }
-    let mut tmp_file = File::create(&tmp_manifest).map_err(|_| RC_SEVERE)?;
-    tmp_file
-        .write_all(out.as_bytes())
-        .map_err(|_| RC_SEVERE)?;
-    tmp_file.sync_all().map_err(|_| RC_SEVERE)?;
-    drop(tmp_file);
-    fs::rename(&tmp_manifest, &manifest_path).map_err(|_| RC_SEVERE)?;
+    write_atomic_checked(&manifest_path, out.as_bytes()).map_err(|_| RC_SEVERE)?;
 
     // Append audit log record
     append_restore_audit(audit_file, archive_bytes, &orig_path, &archive_name);
@@ -369,6 +370,11 @@ fn validate_archive_members(archive_path: &Path, expected_root: &str) -> Result<
 }
 
 fn append_restore_audit(audit_file: &Path, size_bytes: u64, orig_path: &Path, archive_name: &str) {
+    if let Ok(meta) = fs::symlink_metadata(audit_file) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return;
+        }
+    }
     if let Some(parent) = audit_file.parent() {
         if fs::create_dir_all(parent).is_err() {
             return;
@@ -376,10 +382,11 @@ fn append_restore_audit(audit_file: &Path, size_bytes: u64, orig_path: &Path, ar
     }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(audit_file) {
         let now = now_epoch_secs();
+        let clean_path = sanitize_audit_field(&orig_path.to_string_lossy());
+        let clean_arch = sanitize_audit_field(archive_name);
         let _ = writeln!(
             f,
-            "{now}\tEXECUTE\tRESTORED\t{size_bytes}\t{}\tarchive={archive_name};pinned=P",
-            orig_path.display()
+            "{now}\tEXECUTE\tRESTORED\t{size_bytes}\t{clean_path}\tarchive={clean_arch};pinned=P",
         );
     }
 }

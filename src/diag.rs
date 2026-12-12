@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-DIAG
-//!   VERSION:      y2026.4 SV v0.2.2
+//!   VERSION:      y2026.5 SV v0.2.3
 //!   REMARKS:      RUSTC-STYLE DIAGNOSTICS & `SYSPRINT` BATCH SUMMARY TABLE.
 //!
 //! DATA DIVISION.

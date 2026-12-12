@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-ROOTS
-//!   VERSION:      y2026.4 SV v0.2.2
+//!   VERSION:      y2026.5 SV v0.2.3
 //!   REMARKS:      MACOS `.app` BUNDLE (BOUNDED DEPTH-3, D_TYPE PRUNED)
 //!                 & `$PATH` ACTIVE OWNER INDEXER.
 //!
@@ -90,7 +90,7 @@ impl OwnerIndex {
         let mut bin_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         if let Some(path_var) = env::var_os("PATH") {
             for dir in env::split_paths(&path_var) {
-                if !dir.as_os_str().is_empty() {
+                if !dir.as_os_str().is_empty() && dir.is_absolute() {
                     bin_dirs.insert(dir);
                 }
             }
@@ -181,7 +181,9 @@ impl OwnerIndex {
             let path = entry.path();
 
             // PRUNE POINT: Found an `.app` bundle — index it and DO NOT recurse inside.
-            if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".app") {
+            let name_bytes = name.as_bytes();
+            if name_bytes.len() > 4 && name_bytes[name_bytes.len() - 4..].eq_ignore_ascii_case(b".app")
+            {
                 let app_stem = &name[..name.len() - 4];
                 self.insert_name(app_stem);
                 self.step_1110_index_bundle_plist(&path);
@@ -659,9 +661,17 @@ fn decode_xml_entities(s: &str) -> String {
 }
 
 pub fn strip_known_suffixes(name: &str) -> &str {
-    for suffix in [".savedState", ".plist", ".app", ".binarycookies"] {
-        if let Some(stripped) = name.strip_suffix(suffix) {
-            return stripped;
+    let bytes = name.as_bytes();
+    for suffix in [
+        b".savedstate".as_slice(),
+        b".plist",
+        b".app",
+        b".binarycookies",
+    ] {
+        if bytes.len() >= suffix.len()
+            && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        {
+            return &name[..bytes.len() - suffix.len()];
         }
     }
     name
@@ -1002,5 +1012,30 @@ mod tests {
             assert!(parse_info_plist(&link).is_err());
             let _ = fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn multibyte_utf8_folders_do_not_panic_and_suffix_strip_is_case_insensitive() {
+        let base = std::env::temp_dir().join(format!("tgc_utf8_roots_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // Multi-byte UTF-8 directory names where `len - 4` is not a char boundary:
+        // "🦀x" (5 bytes), "ééa" (5 bytes), "日本語" (9 bytes), plus a valid "🦀.app".
+        for dir in ["🦀x", "ééa", "日本語", "🦀.app/Contents"] {
+            fs::create_dir_all(base.join(dir)).unwrap();
+        }
+
+        let mut idx = OwnerIndex::default();
+        idx.step_1100_walk_app_dir(&base, 0);
+        assert_eq!(idx.app_bundle_count, 1);
+        assert!(idx.has_owner("🦀"));
+
+        assert_eq!(strip_known_suffixes("Safari.savedState"), "Safari");
+        assert_eq!(strip_known_suffixes("safari.savedstate"), "safari");
+        assert_eq!(strip_known_suffixes("Foo.SAVEDSTATE"), "Foo");
+        assert_eq!(strip_known_suffixes("Bar.Plist"), "Bar");
+        assert_eq!(strip_known_suffixes("Baz.BINARYCOOKIES"), "Baz");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SCANNER
-//!   VERSION:      y2026.4 SV v0.2.2
+//!   VERSION:      y2026.5 SV v0.2.3
 //!   REMARKS:      ~/Library WALKER & MACOS SYSTEM SAFELIST FILTER.
 //!
 //! ENVIRONMENT DIVISION.
@@ -65,8 +65,49 @@ pub fn scan_library(home: &Path, owners: &OwnerIndex, ledger: &Ledger) -> ScanSu
     let mut summary = ScanSummary::default();
     let library_root = home.join("Library");
 
+    match fs::symlink_metadata(&library_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                summary.partial_errors.push((
+                    library_root,
+                    "refused to traverse symlinked or non-directory ~/Library".to_string(),
+                ));
+                return summary;
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return summary,
+        Err(err) => {
+            if err.kind() == ErrorKind::PermissionDenied {
+                summary
+                    .partial_errors
+                    .push((library_root, format!("permission denied: {err}")));
+            }
+            return summary;
+        }
+    }
+
     for &category in SCAN_CATEGORIES {
         let cat_dir = library_root.join(category);
+        match fs::symlink_metadata(&cat_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    summary.partial_errors.push((
+                        cat_dir,
+                        "refused to traverse symlinked or non-directory category".to_string(),
+                    ));
+                    continue;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                if err.kind() == ErrorKind::PermissionDenied {
+                    summary
+                        .partial_errors
+                        .push((cat_dir, format!("permission denied: {err}")));
+                }
+                continue;
+            }
+        }
         let entries = match fs::read_dir(&cat_dir) {
             Ok(e) => e,
             Err(err) => {
@@ -341,5 +382,40 @@ mod tests {
         assert!(!is_safelisted("PHTPhenotype"));
         assert!(!is_safelisted("com.deleted.vaporware"));
         assert!(!is_safelisted("Vaporware"));
+        // Regression: case-insensitive `.savedState` stripping in safelist
+        assert!(is_safelisted("Safari.savedState"));
+        assert!(is_safelisted("Finder.savedState"));
+        assert!(is_safelisted("tgc.savedState"));
+        assert!(is_safelisted("Homebrew.SAVEDSTATE"));
+        assert!(!is_safelisted("com.deleted.vaporware.savedState"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_library_skips_symlinked_categories() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("tgc_scan_symlink_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let lib = base.join("Library");
+        let outside = base.join("outside_secrets");
+        fs::create_dir_all(&lib).unwrap();
+        fs::create_dir_all(outside.join("com.important.secret")).unwrap();
+        symlink(&outside, lib.join("Caches")).unwrap();
+
+        let owners = OwnerIndex::default();
+        let ledger = Ledger::default();
+        let summary = scan_library(&base, &owners, &ledger);
+
+        assert!(
+            summary.dangling.is_empty(),
+            "symlinked ~/Library/Caches must not yield dangling entries"
+        );
+        assert!(
+            !summary.partial_errors.is_empty(),
+            "symlinked category must be reported in partial_errors"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -7,12 +7,11 @@ use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 use crate::{
     jcl::{RC_OK, RC_SEVERE_ERR},
-    JobState,
+    resolve_home_dir, JobState,
 };
 
 mod ledger_reports;
@@ -183,13 +182,12 @@ impl Report {
 }
 
 fn load_job_state() -> Result<JobState, Report> {
-    env::var_os("HOME")
-        .map(PathBuf::from)
+    resolve_home_dir()
         .map(|home| JobState::init(home, None))
         .ok_or_else(|| {
             Report::from_rc(
                 RC_SEVERE_ERR,
-                ReportBody::with_diagnostics("error: could not determine the HOME directory"),
+                ReportBody::with_diagnostics("error: could not determine an absolute HOME directory"),
             )
         })
 }

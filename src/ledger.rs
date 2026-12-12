@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-LEDGER
-//!   VERSION:      y2026.4 SV v0.2.2
+//!   VERSION:      y2026.5 SV v0.2.3
 //!   REMARKS:      FIXED-WIDTH FLAT-FILE LEDGER (`ledger.dat`),
 //!                 IGNORE LIST (`ignore.dat`), AND 30-DAY TTL ENGINE.
 //!
@@ -36,7 +36,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -48,6 +48,7 @@ const MAX_IGNORE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 const MAX_PIC10_EPOCH: u64 = 9_999_999_999;
 const MAX_PIC15_BYTES: u64 = 999_999_999_999_999;
 static LEDGER_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // ======================================================================
 // DATA DIVISION — WORKING-STORAGE SECTION
@@ -79,23 +80,36 @@ pub struct FileDescriptors {
 
 impl FileDescriptors {
     pub fn resolve(home: &Path, cli_ledger: Option<PathBuf>) -> Self {
+        Self::resolve_with(
+            home,
+            cli_ledger,
+            std::env::var_os("TGC_DD_LEDGER"),
+            std::env::var_os("TGC_DD_AUDIT"),
+            std::env::var_os("TGC_DD_IGNORE"),
+            std::env::var_os("TGC_DD_TRASH"),
+        )
+    }
+
+    fn resolve_with(
+        home: &Path,
+        cli_ledger: Option<PathBuf>,
+        ledger_env: Option<std::ffi::OsString>,
+        audit_env: Option<std::ffi::OsString>,
+        ignore_env: Option<std::ffi::OsString>,
+        trash_env: Option<std::ffi::OsString>,
+    ) -> Self {
         let base_dir = home.join("Library").join("Application Support").join("tgc");
+        let non_empty = |val: Option<std::ffi::OsString>| {
+            val.filter(|v| !v.is_empty()).map(PathBuf::from)
+        };
 
         let ledger_file = cli_ledger
-            .or_else(|| std::env::var_os("TGC_DD_LEDGER").map(PathBuf::from))
+            .or_else(|| non_empty(ledger_env))
             .unwrap_or_else(|| base_dir.join("ledger.dat"));
 
-        let audit_file = std::env::var_os("TGC_DD_AUDIT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| base_dir.join("audit.log"));
-
-        let ignore_file = std::env::var_os("TGC_DD_IGNORE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| base_dir.join("ignore.dat"));
-
-        let trash_dir = std::env::var_os("TGC_DD_TRASH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".tgc_trash"));
+        let audit_file = non_empty(audit_env).unwrap_or_else(|| base_dir.join("audit.log"));
+        let ignore_file = non_empty(ignore_env).unwrap_or_else(|| base_dir.join("ignore.dat"));
+        let trash_dir = non_empty(trash_env).unwrap_or_else(|| home.join(".tgc_trash"));
 
         Self {
             ledger_file,
@@ -308,8 +322,17 @@ pub struct Ledger {
 impl Ledger {
     /// 1000-LOAD-LEDGER-FILE
     pub fn load(path: &Path) -> Result<Self, LedgerError> {
-        if fs::symlink_metadata(path).is_err() {
-            return Ok(Self::default());
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(LedgerError::Io(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "refusing to read symlinked or non-regular ledger file",
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(LedgerError::Io(err)),
         }
         let file = File::open(path)?;
         let mut buf = Vec::new();
@@ -383,8 +406,17 @@ impl Ledger {
 
     /// 3000-LOAD-IGNORE-FILE — Loads optional line-oriented patterns from `FD IGNORE-FILE`.
     pub fn load_ignore_file(&mut self, path: &Path) -> io::Result<usize> {
-        if fs::symlink_metadata(path).is_err() {
-            return Ok(0);
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "refusing to read symlinked or non-regular ignore file",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err),
         }
         let file = File::open(path)?;
         let mut buf = Vec::new();
@@ -549,7 +581,11 @@ impl Ledger {
         let mut canonical_map: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
 
         for (path, record) in std::mem::take(&mut self.quarantined) {
-            if fs::symlink_metadata(&path).is_err() {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                ghosts_dropped += 1;
+                continue;
+            };
+            if meta.file_type().is_symlink() {
                 ghosts_dropped += 1;
                 continue;
             }
@@ -635,11 +671,62 @@ pub fn now_epoch_secs() -> u64 {
 
 fn trim_trailing_slashes(s: &str) -> &str {
     let trimmed = s.trim_end_matches('/');
-    if trimmed.is_empty() && !s.is_empty() {
-        "/"
-    } else {
-        trimmed
+    if trimmed.is_empty() && !s.is_empty() { "/" } else { trimmed }
     }
+
+/// Rejects symlinked or non-regular destinations, writes to a unique `O_EXCL`
+/// temporary sibling, calls `sync_all()`, and atomically renames over `path`.
+pub(crate) fn write_atomic_checked(path: &Path, content: &[u8]) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "refusing to overwrite symlinked or non-regular file",
+                ));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "invalid target file name"))?;
+
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(content)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
 }
 
 fn expand_tilde(target: &str, home: &Path) -> String {
@@ -927,6 +1014,57 @@ mod tests {
             assert!(ledger.save(&link).is_err());
             assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_rejects_dangling_symlink_and_reorg_drops_symlink_entries() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("tgc_ledger_symlinks_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Dangling symlink at ledger.dat must fail Ledger::load (not return empty Ok)
+        let dangling_ledger = base.join("ledger.dat");
+        symlink(base.join("does_not_exist.dat"), &dangling_ledger).unwrap();
+        assert!(Ledger::load(&dangling_ledger).is_err());
+
+        // 2. Symlink in quarantined map sorting before real dir must NOT hijack canonical entry
+        let real_dir = base.join("Library/Caches/z_real_dir");
+        let link_dir = base.join("Library/Caches/a_symlink_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &link_dir).unwrap();
+
+        let mut ledger = Ledger::default();
+        ledger.reconcile(
+            1000,
+            &[
+                (link_dir.clone(), "a_symlink_dir".into(), 100),
+                (real_dir.clone(), "z_real_dir".into(), 200),
+            ],
+        );
+        let report = ledger.reorg();
+        assert_eq!(report.ghosts_dropped, 1);
+        assert_eq!(report.active_records, 1);
+        assert!(ledger.quarantined.contains_key(&real_dir));
+        assert!(!ledger.quarantined.contains_key(&link_dir));
+
+        // 3. Empty TGC_DD_* env vars fall back to default paths under $HOME instead of CWD
+        let fds = FileDescriptors::resolve_with(
+            &base,
+            None,
+            Some("".into()),
+            Some("".into()),
+            Some("".into()),
+            Some("".into()),
+        );
+        assert_eq!(
+            fds.ledger_file,
+            base.join("Library/Application Support/tgc/ledger.dat")
+        );
+        assert_eq!(fds.trash_dir, base.join(".tgc_trash"));
 
         let _ = fs::remove_dir_all(&base);
     }

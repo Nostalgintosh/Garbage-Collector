@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-MAC
-//!   VERSION:      y2026.4 SV v0.2.2
+//!   VERSION:      y2026.5 SV v0.2.3
 //!   DATE-WRITTEN: 2026-12-02
 //!   REMARKS:      THE GARBAGE COLLECTOR (TGC) — MACOS EDITION.
 //!                 TREATS ~/Library METADATA LIKE RUST OWNERSHIP WITH A
@@ -160,11 +160,11 @@ fn main() -> ExitCode {
             )
         }
         cmd => {
-            let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+            let Some(home) = resolve_home_dir() else {
                 printer.emit(
-                    &Diagnostic::error("could not determine `$HOME` directory")
+                    &Diagnostic::error("could not determine an absolute `$HOME` directory")
                         .code("E0002")
-                        .help("ensure the `HOME` environment variable is set"),
+                        .help("ensure the `HOME` environment variable is set to an absolute path"),
                 );
                 let summary = SysprintSummary {
                     final_rc: RC_SEVERE_ERR,
@@ -796,14 +796,9 @@ fn step_4000_sweep_expired(state: &mut JobState, opts: SweepOptions, printer: &P
         );
     }
 
-    if let Some(rc) = state.sweep.guard_abort_rc {
-        state.sysprint.orphans_tracked = state.ledger.quarantined.len();
-        return rc;
-    }
-
     let mut step_rc = RC_OK;
 
-    if execute {
+    if execute && (state.sweep.guard_abort_rc.is_none() || !state.sweep.staged.is_empty()) {
         state.sysprint.items_swept = state.sweep.staged.len();
         if let Err(err) = state.ledger.save(&state.fds.ledger_file) {
             printer.emit(
@@ -843,6 +838,10 @@ fn step_4000_sweep_expired(state: &mut JobState, opts: SweepOptions, printer: &P
                 .code("E0201")
                 .location(shorten_home(path, &state.home)),
         );
+    }
+
+    if let Some(rc) = state.sweep.guard_abort_rc {
+        return rc.max(step_rc);
     }
 
     if state.sweep.dry_run {
@@ -1146,4 +1145,87 @@ fn step_8000_purge_trash(state: &mut JobState, opts: PurgeOptions, printer: &Pri
 fn step_9000_emit_sysprint(printer: &Printer, summary: &SysprintSummary) -> ExitCode {
     printer.emit_sysprint(summary);
     ExitCode::from(summary.final_rc)
+}
+
+pub(crate) fn resolve_home_dir() -> Option<PathBuf> {
+    resolve_home_value(env::var_os("HOME").as_deref())
+}
+
+fn resolve_home_value(val: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    val.filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn resolve_home_rejects_empty_and_relative_paths() {
+        assert_eq!(resolve_home_value(None), None);
+        assert_eq!(resolve_home_value(Some(OsStr::new(""))), None);
+        assert_eq!(resolve_home_value(Some(OsStr::new("relative/home"))), None);
+        assert_eq!(
+            resolve_home_value(Some(OsStr::new("/Users/example"))),
+            Some(PathBuf::from("/Users/example"))
+        );
+    }
+
+    #[test]
+    fn partial_sweep_persists_ledger_when_subsequent_item_aborts_rc_12() {
+        let base = std::env::temp_dir().join(format!("tgc_partial_sweep_save_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let first = base.join("Library/Caches/com.aaa.first");
+        let second_real = base.join("outside_secret");
+        let second_link = base.join("Library/Caches/com.zzz.symlink");
+        fs::create_dir_all(&first).unwrap();
+        fs::write(first.join("cache.dat"), b"payload").unwrap();
+        fs::create_dir_all(&second_real).unwrap();
+        symlink(&second_real, &second_link).unwrap();
+
+        let mut state = JobState::init(base.clone(), None);
+        state.now = 1000 + DROP_TTL_SECS;
+        state.ledger.reconcile(
+            1000,
+            &[
+                (first.clone(), "com.aaa.first".into(), 7),
+                (second_link.clone(), "com.zzz.symlink".into(), 7),
+            ],
+        );
+        state.ledger.save(&state.fds.ledger_file).unwrap();
+
+        let printer = Printer::plain();
+        let rc = step_4000_sweep_expired(
+            &mut state,
+            SweepOptions {
+                execute: true,
+                force: false,
+                check_lsof: false,
+                require_backup: false,
+                rclone_remote: None,
+            },
+            &printer,
+        );
+
+        assert_eq!(rc, RC_SEVERE_ERR);
+        assert!(!first.exists(), "first item was swept to trash");
+        assert_eq!(state.sysprint.items_swept, 1);
+
+        let reloaded = Ledger::load(&state.fds.ledger_file).unwrap();
+        assert!(
+            !reloaded.quarantined.contains_key(&first),
+            "swept item must be removed from ledger.dat even after later RC=12 abort"
+        );
+        assert!(
+            reloaded.quarantined.contains_key(&second_link),
+            "un-swept item must remain in ledger.dat"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -1,12 +1,12 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-CLI
-//!   VERSION:      y2026.4 SV v0.2.2
+//!   VERSION:      y2026.5 SV v0.2.3
 //!   REMARKS:      ZERO-DEPENDENCY `std::env::args` PARM PARSER.
 //!
 //! DATA DIVISION.
 //!   WORKING-STORAGE SECTION.
-//!     01 WS-VERSION   PIC X(17) VALUE "y2026.4 SV v0.2.2".
+//!     01 WS-VERSION   PIC X(17) VALUE "y2026.5 SV v0.2.3".
 //!     01 WS-COMMAND   (CHECK | STATUS | SWEEP | PROTECT | RESTORE | PURGE | HELP | VERSION).
 //!
 //! PROCEDURE DIVISION.
@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-pub const VERSION: &str = "y2026.4 SV v0.2.2";
+pub const VERSION: &str = "y2026.5 SV v0.2.3";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cli {
@@ -86,6 +86,7 @@ pub fn parse_env() -> Result<Cli, CliError> {
 /// 2000-PARSE-SUBCOMMAND
 pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
     let mut no_color = false;
+    let mut global_verbose = false;
     let mut ledger_path: Option<PathBuf> = None;
     let mut positional: Vec<String> = Vec::new();
 
@@ -97,6 +98,10 @@ pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
                 no_color = true;
                 i += 1;
             }
+            "--verbose" | "-v" if positional.is_empty() => {
+                global_verbose = true;
+                i += 1;
+            }
             "--ledger" => {
                 let next = args.get(i + 1).ok_or_else(|| {
                     CliError::new(
@@ -104,12 +109,18 @@ pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
                         Some("usage: --ledger <path/to/ledger.dat>".to_string()),
                     )
                 })?;
+                if next.trim().is_empty() || next.starts_with('-') {
+                    return Err(CliError::new(
+                        format!("invalid value `{next}` for `--ledger`"),
+                        Some("usage: --ledger <path/to/ledger.dat>".to_string()),
+                    ));
+                }
                 ledger_path = Some(PathBuf::from(next));
                 i += 2;
             }
             _ if arg.starts_with("--ledger=") => {
                 let val = &arg["--ledger=".len()..];
-                if val.is_empty() {
+                if val.trim().is_empty() {
                     return Err(CliError::new(
                         "empty value for `--ledger=`",
                         Some("usage: --ledger <path/to/ledger.dat>".to_string()),
@@ -151,12 +162,12 @@ pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
                 ))
             }
         },
-        "check" => parse_check(rest)?,
-        "status" => parse_status(rest)?,
-        "sweep" => parse_sweep(rest)?,
+        "check" => parse_check(rest, global_verbose)?,
+        "status" => parse_status(rest, global_verbose)?,
+        "sweep" => parse_sweep(rest, global_verbose)?,
         "protect" => parse_protect(rest)?,
         "restore" => parse_restore(rest)?,
-        "purge" => parse_purge(rest)?,
+        "purge" => parse_purge(rest, global_verbose)?,
         other => {
             return Err(CliError::new(
                 format!("unknown subcommand `{other}`"),
@@ -175,10 +186,10 @@ pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
     })
 }
 
-fn parse_check(args: &[String]) -> Result<Command, CliError> {
+fn parse_check(args: &[String], global_verbose: bool) -> Result<Command, CliError> {
     // Safe by default: `check` never writes ledger.dat unless `--execute` is passed.
     let mut write_ledger = false;
-    let mut verbose = false;
+    let mut verbose = global_verbose;
     for arg in args {
         match arg.as_str() {
             "--execute" => write_ledger = true,
@@ -199,8 +210,8 @@ fn parse_check(args: &[String]) -> Result<Command, CliError> {
     })
 }
 
-fn parse_status(args: &[String]) -> Result<Command, CliError> {
-    let mut verbose = false;
+fn parse_status(args: &[String], global_verbose: bool) -> Result<Command, CliError> {
+    let mut verbose = global_verbose;
     for arg in args {
         match arg.as_str() {
             "-v" | "--verbose" => verbose = true,
@@ -216,10 +227,10 @@ fn parse_status(args: &[String]) -> Result<Command, CliError> {
     Ok(Command::Status { verbose })
 }
 
-fn parse_sweep(args: &[String]) -> Result<Command, CliError> {
+fn parse_sweep(args: &[String], global_verbose: bool) -> Result<Command, CliError> {
     let mut execute = false;
     let mut force = false;
-    let mut verbose = false;
+    let mut verbose = global_verbose;
     let mut rclone_remote: Option<String> = None;
     let mut no_backup = false;
 
@@ -250,12 +261,18 @@ fn parse_sweep(args: &[String]) -> Result<Command, CliError> {
                         Some("usage: --rclone-remote gdrive:tgc_backups".to_string()),
                     )
                 })?;
+                if next.trim().is_empty() || next.starts_with('-') {
+                    return Err(CliError::new(
+                        format!("invalid value `{next}` for `--rclone-remote`"),
+                        Some("usage: --rclone-remote gdrive:tgc_backups".to_string()),
+                    ));
+                }
                 rclone_remote = Some(next.clone());
                 i += 2;
             }
             _ if arg.starts_with("--rclone-remote=") => {
                 let val = &arg["--rclone-remote=".len()..];
-                if val.is_empty() {
+                if val.trim().is_empty() {
                     return Err(CliError::new(
                         "empty value for `--rclone-remote=`",
                         Some("usage: --rclone-remote gdrive:tgc_backups".to_string()),
@@ -377,10 +394,10 @@ fn parse_restore(args: &[String]) -> Result<Command, CliError> {
     Ok(Command::Restore { target })
 }
 
-fn parse_purge(args: &[String]) -> Result<Command, CliError> {
+fn parse_purge(args: &[String], global_verbose: bool) -> Result<Command, CliError> {
     let mut execute = false;
     let mut force = false;
-    let mut verbose = false;
+    let mut verbose = global_verbose;
 
     for arg in args {
         match arg.as_str() {
@@ -579,5 +596,25 @@ mod tests {
         assert!(parse_args(&s(&["restore", ""])).is_err());
         assert!(parse_args(&s(&["restore", "   "])).is_err());
         assert!(parse_args(&s(&["restore", "com.evil\x1b[31m"])).is_err());
+    }
+
+    #[test]
+    fn global_verbose_and_flag_value_validation_work() {
+        let cli = parse_args(&s(&["--verbose", "status"])).unwrap();
+        assert_eq!(cli.command, Command::Status { verbose: true });
+
+        let cli2 = parse_args(&s(&["-v", "check", "--execute"])).unwrap();
+        assert_eq!(
+            cli2.command,
+            Command::Check {
+                write_ledger: true,
+                verbose: true
+            }
+        );
+
+        assert!(parse_args(&s(&["--ledger", "", "status"])).is_err());
+        assert!(parse_args(&s(&["--ledger", "--verbose", "status"])).is_err());
+        assert!(parse_args(&s(&["sweep", "--rclone-remote", ""])).is_err());
+        assert!(parse_args(&s(&["sweep", "--rclone-remote", "--execute"])).is_err());
     }
 }
