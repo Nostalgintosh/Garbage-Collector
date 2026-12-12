@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SWEEPER
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.8 SV v0.2.6
 //!   REMARKS:      ARCHIVE-BEFORE-PURGE (`.tar.gz` COMPACTION VIA NATIVE
 //!                 `/usr/bin/tar`), GOOGLE DRIVE BACKUP GATE (`step_4350`),
 //!                 FLAT `~/.tgc_trash/manifest.dat`, TWO-TIER 7-DAY PURGE,
@@ -36,7 +36,9 @@ use std::process::Command;
 
 use crate::backup;
 use crate::guard;
-use crate::ledger::{Ledger, LedgerRecord};
+use crate::ledger::{
+    ensure_private_parent, set_private_dir_mode, set_private_file_mode, Ledger, LedgerRecord,
+};
 use crate::roots::OwnerIndex;
 use crate::scanner::{is_safelisted, SCAN_CATEGORIES};
 
@@ -95,6 +97,7 @@ pub fn step_4300_compact_and_drop(
     rclone_remote: Option<&str>,
 ) -> Result<(String, u64), u8> {
     fs::create_dir_all(trash_dir).map_err(|_| guard::RC_SEVERE)?;
+    set_private_dir_mode(trash_dir);
 
     let name = locked_target
         .file_name()
@@ -102,13 +105,18 @@ pub fn step_4300_compact_and_drop(
         .unwrap_or("orphan");
     let parent_dir = locked_target.parent().ok_or(guard::RC_SEVERE)?;
 
-    // Choose collision-free `<timestamp>_<name>.tar.gz` filename inside trash_dir
-    let mut archive_name = format!("{timestamp}_{name}.tar.gz");
+    // Choose collision-free `<timestamp>_<name>.tar.gz` filename inside trash_dir,
+    // keeping total filename length <= 255 bytes (macOS APFS/HFS+ NAME_MAX).
+    let ts_prefix = format!("{timestamp}_");
+    let suffix = ".tar.gz";
+    let max_stem_bytes = 255usize.saturating_sub(ts_prefix.len() + suffix.len() + 12);
+    let safe_stem = truncate_utf8_bytes(name, max_stem_bytes);
+    let mut archive_name = format!("{ts_prefix}{safe_stem}{suffix}");
     let mut archive_path = trash_dir.join(&archive_name);
     if archive_path.exists() {
         let mut idx = 1u32;
         loop {
-            let candidate = format!("{timestamp}_{name}-{idx}.tar.gz");
+            let candidate = format!("{ts_prefix}{safe_stem}-{idx}{suffix}");
             let cand_path = trash_dir.join(&candidate);
             if !cand_path.exists() {
                 archive_name = candidate;
@@ -143,6 +151,7 @@ pub fn step_4300_compact_and_drop(
         );
         return Err(guard::RC_SEVERE);
     }
+    set_private_file_mode(&archive_path);
 
     // 2. STEP 4350: Backup to Google Drive (HARD GATE — aborts deletion on error)
     if require_backup {
@@ -158,9 +167,14 @@ pub fn step_4300_compact_and_drop(
 
     // 3. Append `<ARCHIVE_FILENAME>|<ORIGINAL_ABS_PATH>` to flat `~/.tgc_trash/manifest.dat`
     let manifest_path = trash_dir.join("manifest.dat");
-    let mut manifest = OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut manifest_opts = OpenOptions::new();
+    manifest_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        manifest_opts.mode(0o600);
+    }
+    let mut manifest = manifest_opts
         .open(&manifest_path)
         .map_err(|_| guard::RC_SEVERE)?;
     writeln!(manifest, "{}|{}", archive_name, locked_target.display())
@@ -169,6 +183,7 @@ pub fn step_4300_compact_and_drop(
         eprintln!("error[GC018]: could not sync restore manifest: {err}");
         guard::RC_SEVERE
     })?;
+    set_private_file_mode(&manifest_path);
 
     // 4. Only delete original AFTER compaction + Drive backup + manifest append succeed
     if locked_target.is_dir() {
@@ -605,6 +620,17 @@ pub fn purge_trash(
     report
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// 6000-WRITE-AUDIT-RECORD
 fn log_audit(
     audit_file: &Path,
@@ -615,18 +641,26 @@ fn log_audit(
     path: &Path,
     detail: &str,
 ) {
-    if let Some(parent) = audit_file.parent() {
-        if fs::create_dir_all(parent).is_err() {
-            return;
-        }
+    if ensure_private_parent(audit_file).is_err() {
+        return;
     }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(audit_file) {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(audit_file) {
         let mode = if execute { "EXECUTE" } else { "DRY_RUN" };
+        let clean = |s: &str| s.replace(['\n', '\r', '\t'], " ");
         let _ = writeln!(
             file,
-            "{now}\t{mode}\t{action}\t{size_bytes}\t{}\t{detail}",
-            path.display()
+            "{now}\t{mode}\t{action}\t{size_bytes}\t{}\t{}",
+            clean(&path.to_string_lossy()),
+            clean(detail)
         );
+        set_private_file_mode(audit_file);
     }
 }
 
@@ -897,6 +931,62 @@ mod tests {
         );
         assert_eq!(due.staged.len(), 1);
         assert!(!target.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compact_truncates_long_archive_names_under_255_bytes_and_enforces_private_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("tgc_long_name_perms_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // 245-byte directory name (valid APFS <= 255, but `{ts}_{name}.tar.gz` would exceed 255!)
+        let long_name = format!("com.example.{}", "a".repeat(233));
+        assert_eq!(long_name.len(), 245);
+        let target = base.join("Library/Caches").join(&long_name);
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("data.bin"), b"payload").unwrap();
+
+        let trash_dir = base.join(".tgc_trash");
+        let (archive_name, _) =
+            step_4300_compact_and_drop(&target, &trash_dir, &base, 1_764_718_800, false, None)
+                .unwrap();
+
+        assert!(archive_name.len() <= 255);
+        assert!(!target.exists());
+        assert_eq!(
+            fs::symlink_metadata(&trash_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(trash_dir.join(&archive_name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(trash_dir.join("manifest.dat"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let restored = step_5000_restore_archive(
+            &long_name,
+            &trash_dir,
+            &base.join("Library/Application Support/tgc/ledger.dat"),
+            &base,
+            &base.join("Library/Application Support/tgc/audit.log"),
+        )
+        .unwrap();
+        assert_eq!(restored, target);
+        assert_eq!(fs::read(target.join("data.bin")).unwrap(), b"payload");
 
         let _ = fs::remove_dir_all(&base);
     }

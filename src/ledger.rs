@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-LEDGER
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.8 SV v0.2.6
 //!   REMARKS:      FIXED-WIDTH FLAT-FILE LEDGER (`ledger.dat`),
 //!                 IGNORE LIST (`ignore.dat`), AND 30-DAY TTL ENGINE.
 //!
@@ -35,7 +35,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -377,12 +377,17 @@ impl Ledger {
 
     /// 2000-SAVE-LEDGER-ATOMIC — Atomic write to sibling `.tmp`, `sync_all()`, and `rename()`.
     pub fn save(&self, path: &Path) -> Result<(), LedgerError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        ensure_private_parent(path)?;
 
         let tmp_path = path.with_extension("dat.tmp");
-        let mut file = File::create(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         writeln!(file, "{LEDGER_HEADER}")?;
 
         for record in self.protected.values() {
@@ -394,6 +399,7 @@ impl Ledger {
 
         file.sync_all()?;
         drop(file);
+        set_private_file_mode(&tmp_path);
         fs::rename(&tmp_path, path)?;
         Ok(())
     }
@@ -538,6 +544,34 @@ impl Ledger {
 
         report
     }
+}
+
+pub(crate) fn ensure_private_parent(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+        set_private_dir_mode(parent);
+    }
+    Ok(())
+}
+
+pub(crate) fn set_private_dir_mode(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+pub(crate) fn set_private_file_mode(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 pub fn now_epoch_secs() -> u64 {
@@ -764,6 +798,39 @@ mod tests {
         assert_eq!(kept.orphaned_epoch, 1_000_000, "must preserve earliest orphaned_epoch");
         assert_eq!(kept.last_seen_epoch, 1_060_000);
         assert_eq!(kept.size_bytes, 1024);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_supports_bare_relative_filename_and_enforces_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("tgc_ledger_perms_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let nested_ledger = base.join("state/ledger.dat");
+
+        let mut ledger = Ledger::default();
+        ledger.protect("com.example.keep".into(), 1000, &base);
+        ledger.save(&nested_ledger).unwrap();
+
+        let dir_mode = fs::symlink_metadata(nested_ledger.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = fs::symlink_metadata(&nested_ledger)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+
+        // Bare filename (parent() == Some("")) must not fail create_dir_all("")
+        let bare = Path::new("ledger.dat");
+        assert!(ensure_private_parent(bare).is_ok());
 
         let _ = fs::remove_dir_all(&base);
     }

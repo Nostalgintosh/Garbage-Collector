@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-RESTORE
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.8 SV v0.2.6
 //!   PURPOSE:      UNPACK COMPACTED `.tar.gz` ARCHIVES FROM `~/.tgc_trash`
 //!                 USING FLAT `manifest.dat` AND PIN AS `P` (PROTECTED).
 //!
@@ -29,7 +29,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::ledger::{now_epoch_secs, Ledger};
+use crate::ledger::{ensure_private_parent, now_epoch_secs, set_private_file_mode, Ledger};
 
 // =========================================================================
 // DATA DIVISION — WORKING-STORAGE SECTION
@@ -193,18 +193,24 @@ pub fn step_5100_mark_protected(
 }
 
 fn append_restore_audit(audit_file: &Path, size_bytes: u64, orig_path: &Path, archive_name: &str) {
-    if let Some(parent) = audit_file.parent() {
-        if fs::create_dir_all(parent).is_err() {
-            return;
-        }
+    if ensure_private_parent(audit_file).is_err() {
+        return;
     }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(audit_file) {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(audit_file) {
         let now = now_epoch_secs();
         let _ = writeln!(
             f,
             "{now}\tEXECUTE\tRESTORED\t{size_bytes}\t{}\tarchive={archive_name};pinned=P",
             orig_path.display()
         );
+        set_private_file_mode(audit_file);
     }
 }
 

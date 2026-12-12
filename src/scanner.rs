@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SCANNER
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.8 SV v0.2.6
 //!   REMARKS:      ~/Library WALKER & MACOS SYSTEM SAFELIST FILTER.
 //!
 //! ENVIRONMENT DIVISION.

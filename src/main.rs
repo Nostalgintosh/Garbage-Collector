@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-MAC
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.8 SV v0.2.6
 //!   DATE-WRITTEN: 2026-12-02
 //!   REMARKS:      THE GARBAGE COLLECTOR (TGC) — MACOS EDITION.
 //!                 TREATS ~/Library METADATA LIKE RUST OWNERSHIP WITH A
@@ -569,7 +569,17 @@ fn step_3000_update_ledger(
     reconcile_check(state);
 
     if write_ledger {
-        if let Err(err) = state.ledger.save(&state.fds.ledger_file) {
+        if state.owners.app_dir_errors > 0 {
+            printer.emit(
+                &Diagnostic::warning(format!(
+                    "skipping ledger.dat write because {} application root directory/directories were unreadable",
+                    state.owners.app_dir_errors
+                ))
+                .code("W0110")
+                .location(shorten_home(&state.fds.ledger_file, &state.home))
+                .help("fix directory permissions on /Applications or ~/Applications to avoid false-positive quarantines"),
+            );
+        } else if let Err(err) = state.ledger.save(&state.fds.ledger_file) {
             printer.emit(
                 &Diagnostic::error(format!("atomic write to FD LEDGER-FILE failed: {err}"))
                     .code("E0101")
@@ -1142,4 +1152,32 @@ fn step_8000_purge_trash(state: &mut JobState, opts: PurgeOptions, printer: &Pri
 fn step_9000_emit_sysprint(printer: &Printer, summary: &SysprintSummary) -> ExitCode {
     printer.emit_sysprint(summary);
     ExitCode::from(summary.final_rc)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn check_execute_skips_ledger_write_when_app_dir_errors_nonzero() {
+        let base = std::env::temp_dir().join(format!("tgc_check_app_dir_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cache = base.join("Library/Caches/com.installed.app");
+        fs::create_dir_all(&cache).unwrap();
+
+        let mut state = JobState::init(base.clone(), None);
+        state.owners.app_dir_errors = 1;
+        state.scan = scanner::scan_library(&base, &state.owners, &state.ledger);
+
+        let printer = Printer::plain();
+        let rc = step_3000_update_ledger(&mut state, true, false, &printer);
+        assert_eq!(rc, RC_WARNING);
+        assert!(
+            !state.fds.ledger_file.exists(),
+            "ledger.dat must not be written when app root indexing had PermissionDenied errors"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

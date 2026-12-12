@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-ROOTS
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.8 SV v0.2.6
 //!   REMARKS:      MACOS `.app` BUNDLE (BOUNDED DEPTH-3, D_TYPE PRUNED)
 //!                 & `$PATH` ACTIVE OWNER INDEXER.
 //!
@@ -58,6 +58,7 @@ pub struct OwnerIndex {
     indexing_system: bool,
     pub app_bundle_count: usize,
     pub cli_binary_count: usize,
+    pub app_dir_errors: usize,
     pub partial_errors: Vec<(PathBuf, String)>,
 }
 
@@ -153,6 +154,7 @@ impl OwnerIndex {
             Ok(e) => e,
             Err(err) => {
                 if err.kind() == ErrorKind::PermissionDenied {
+                    self.app_dir_errors += 1;
                     self.partial_errors
                         .push((dir.to_path_buf(), format!("permission denied: {err}")));
                 }
@@ -250,6 +252,7 @@ impl OwnerIndex {
             Ok(e) => e,
             Err(err) => {
                 if err.kind() == ErrorKind::PermissionDenied {
+                    self.app_dir_errors += 1;
                     self.partial_errors
                         .push((dir.to_path_buf(), format!("permission denied: {err}")));
                 }
@@ -900,6 +903,18 @@ mod tests {
         assert!(!idx.has_owner("InnerHelper"));
         assert!(!idx.has_owner("Hidden"));
         assert!(!idx.has_owner("TooDeep"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = base.join("LockedApps");
+            fs::create_dir_all(&locked).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let mut idx2 = OwnerIndex::default();
+            idx2.step_1100_walk_app_dir(&locked, 0);
+            let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+            assert_eq!(idx2.app_dir_errors, 1);
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
