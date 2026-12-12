@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{c_int, c_ulong};
 use std::fmt::Write as _;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::process::{Command, Output, Stdio};
@@ -187,7 +187,9 @@ fn load_job_state() -> Result<JobState, Report> {
         .ok_or_else(|| {
             Report::from_rc(
                 RC_SEVERE_ERR,
-                ReportBody::with_diagnostics("error: could not determine an absolute HOME directory"),
+                ReportBody::with_diagnostics(
+                    "error: could not determine an absolute HOME directory",
+                ),
             )
         })
 }
@@ -334,7 +336,7 @@ enum Key {
     Other,
 }
 
-fn read_key(input: &mut impl Read) -> io::Result<Key> {
+fn read_key(input: &mut impl BufRead) -> io::Result<Key> {
     let mut bytes = input.bytes();
     let Some(byte) = bytes.next().transpose()? else {
         return Ok(Key::Idle);
@@ -556,7 +558,8 @@ impl Frame {
         self.text.push_str(self.palette.sgr(Style::Border));
         self.text.push(' ');
         self.text.push(left);
-        self.text.push_str(&"─".repeat(self.width.saturating_sub(2)));
+        self.text
+            .push_str(&"─".repeat(self.width.saturating_sub(2)));
         self.text.push(right);
         self.text.push_str("\r\n");
         self.next_row += 1;
@@ -575,7 +578,8 @@ impl Frame {
         self.text.push_str(self.palette.sgr(first_style));
         if matches!(first_style, Style::Header | Style::Selected) {
             // Fill the bar before drawing its label.
-            self.text.push_str(&" ".repeat(self.width.saturating_sub(2)));
+            self.text
+                .push_str(&" ".repeat(self.width.saturating_sub(2)));
             let _ = write!(self.text, "\x1b[{}G", 3);
         }
         self.text.push(' ');
@@ -599,7 +603,9 @@ impl Frame {
     }
 
     fn footer(&mut self, shortcuts: &[&str]) {
-        let separator = self.bottom.saturating_sub(shortcuts.len().saturating_add(1));
+        let separator = self
+            .bottom
+            .saturating_sub(shortcuts.len().saturating_add(1));
         while self.next_row < separator {
             self.row("", Style::Text);
         }

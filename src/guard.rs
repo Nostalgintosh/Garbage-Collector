@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-GUARD
-//!   VERSION:      y2026.7 SV v0.2.5
+//!   VERSION:      y2026.8 SV v1.0.0-rc.1
 //!   PURPOSE:      CIRCUIT BREAKERS & BLAST-RADIUS LOCKS FOR TGC-MAC.
 //!
 //! DATA DIVISION — WORKING-STORAGE SECTION.
@@ -26,9 +26,9 @@ use crate::diag::Printer;
 // =========================================================================
 // DATA DIVISION — WORKING-STORAGE SECTION
 // =========================================================================
-pub const RC_SEVERE: u8 = 12;                         // PIC 9(02) - ABEND / Abort
-pub const MIN_ROOTS_FLOOR: usize = 10;                // PIC 9(02) - Min active owners
-pub const MAX_SWEEP_ITEMS: usize = 15;                // PIC 9(02) - Max paths per run
+pub const RC_SEVERE: u8 = 12; // PIC 9(02) - ABEND / Abort
+pub const MIN_ROOTS_FLOOR: usize = 10; // PIC 9(02) - Min active owners
+pub const MAX_SWEEP_ITEMS: usize = 15; // PIC 9(02) - Max paths per run
 pub const MAX_SWEEP_BYTES: u64 = 2 * 1024 * 1024 * 1024; // PIC 9(10) - 2 GiB cap
 
 // =========================================================================
@@ -60,12 +60,16 @@ pub fn step_4100_check_sweep_cap(targets: &[PathBuf], force: bool) -> Result<u64
         total_bytes = total_bytes.saturating_add(dir_size_bytes(path));
     }
 
-    if !force && (targets.len() > MAX_SWEEP_ITEMS || total_bytes > MAX_SWEEP_BYTES) {
+    check_sweep_totals(targets.len(), total_bytes, force)?;
+    Ok(total_bytes)
+}
+
+pub fn check_sweep_totals(items: usize, total_bytes: u64, force: bool) -> Result<(), u8> {
+    if !force && (items > MAX_SWEEP_ITEMS || total_bytes > MAX_SWEEP_BYTES) {
         let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
         eprintln!(
             "error[GC013]: sweep cap exceeded ({} items, {:.2} MB)",
-            targets.len(),
-            total_mb
+            items, total_mb
         );
         eprintln!(
             "  = note: safety ceiling is {} items or 2048.00 MB per run",
@@ -75,7 +79,7 @@ pub fn step_4100_check_sweep_cap(targets: &[PathBuf], force: bool) -> Result<u64
         return Err(RC_SEVERE);
     }
 
-    Ok(total_bytes)
+    Ok(())
 }
 
 /// STEP 4200: CANONICAL PATH LOCK
@@ -138,7 +142,11 @@ pub fn step_4200_canonical_path_lock(target: &Path, home_dir: &Path) -> Result<P
 
     // 3. Reject symlinks on the target BEFORE canonicalization
     let meta = fs::symlink_metadata(target).map_err(|e| {
-        eprintln!("error[GC014]: cannot stat target {}: {}", target.display(), e);
+        eprintln!(
+            "error[GC014]: cannot stat target {}: {}",
+            target.display(),
+            e
+        );
         RC_SEVERE
     })?;
 
@@ -159,8 +167,10 @@ pub fn step_4200_canonical_path_lock(target: &Path, home_dir: &Path) -> Result<P
     // 5. Enforce strict containment (direct child of allowed category, never self)
     let valid_cat = canon_cat.parent() == Some(canon_library.as_path());
     let inside_cat = canon_target.parent() == Some(canon_cat.as_path());
-    let inside_library =
-        valid_cat && inside_cat && canon_target.starts_with(&canon_library) && canon_target != canon_library;
+    let inside_library = valid_cat
+        && inside_cat
+        && canon_target.starts_with(&canon_library)
+        && canon_target != canon_library;
     let is_self = canon_target == self_state || canon_target.starts_with(&self_state);
 
     if !inside_library || is_self {
@@ -383,7 +393,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn canonical_locks_reject_symlinked_library_category_and_trash_roots() {
-        let base = std::env::temp_dir().join(format!("tgc_guard_symlink_roots_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("tgc_guard_symlink_roots_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
 
         // Case 1: ~/Library/Caches is a symlink to ~/Library/Keychains (inside Library, but un-scanned!)

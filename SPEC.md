@@ -1,6 +1,6 @@
 # Technical Specification: The Garbage Collector (`tgc`) — macOS Edition
 
-**Version:** `y2026.7 SV v0.2.5`
+**Version:** `y2026.8 SV v1.0.0-rc.1`
 
 The macOS backend implements the cleanup workflow described below. Linux and Windows builds expose `cache-preview` for explicit user-cache measurements. The preview does not infer ownership, write a ledger, or delete files.
 
@@ -28,7 +28,9 @@ tgc/
 │   └── com.local.tgc.plist
 └── src/
     ├── main.rs        # Entry point, JCL-style Rust job decks & numbered steps
-    ├── backup.rs      # TGC-BACKUP (step_4350) Google Drive / rclone backup gate
+    ├── backup.rs      # Direct Google Drive upload and readback
+    ├── cache_cleanup.rs # Per-file macOS age selector and saved plan
+    ├── recovery.rs    # Versioned, independent archive recovery record
     ├── cli.rs         # Zero-dependency std::env::args parser
     ├── diag.rs        # rustc-style diagnostics & SYSPRINT summary table
     ├── guard.rs       # TGC-GUARD circuit breakers (step_1900, step_4100, step_4200)
@@ -48,8 +50,10 @@ tgc/
 | :--- | :--- |
 | `tgc check [--execute \| --dry-run] [--verbose]` | Submits `TGCCHECK`: indexes active owners (depth 3), scans `~/Library/`, reconciles `ledger.dat` (written only with `--execute`; never deletes targets), and emits `rustc`-style diagnostics + `SYSPRINT`. |
 | `tgc status [--verbose]` | Submits `TGCSTAT`: displays `[P]` protected entries, `[Q]` quarantined entries with remaining 30-day TTL (e.g. `29d 14h`), and reclaimable space. |
-| `tgc sweep [--execute] [--force] [--verbose]` | Submits `TGCSWEEP`: moves expired entries into reversible `~/.tgc_trash/<timestamp>/` + `manifest.dat`. Defaults to `--dry-run`. Enforces `lsof` open-handle checks, Canonical Path Lock, and Max Sweep Cap (15 items / 2 GiB) unless `--force`. `--force` never bypasses the 30-day TTL. |
-| `tgc restore <path-or-id>` | Submits `TGCREST`: moves a trashed item back to its exact original location from `~/.tgc_trash/` and marks it `P` (Protected) in `ledger.dat`. |
+| `tgc sweep [--execute] [--force]` | Previews or archives ownerless cache entries after their 30-day quarantine. Other Library categories remain in reports. The default cap is 15 items or 2 GiB. |
+| `tgc sweep --aged-caches [--plan FILE] [--execute]` | Previews individual cache files last modified at least 365 days ago. With `--plan`, preview writes the exact paths and file identities to a new file. Apply requires that plan and rechecks age, protection, paths and open files. |
+| `tgc restore --list` or `tgc restore <archive-id-or-unique-query>` | Lists local archives or restores one explicitly identified archive. Legacy manifest queries work when unique. Existing destinations are protected. |
+| `tgc restore --backup-dir DIR <archive-id>` | Verifies and restores a downloaded archive and its recovery record without access to the local manifest, trash or ledger. |
 | `tgc purge [--execute] [--force] [--verbose]` | Submits `TGCPURGE`: permanently deletes `~/.tgc_trash/` batches older than 7 days (`604_800` s). Defaults to `--dry-run`. |
 | `tgc protect <target> [--remove] [--list]` | Submits `TGCPROT`: pins a path, bundle ID, or app name with `'static` (`P`) lifetime. |
 
@@ -62,7 +66,8 @@ tgc/
 4. **Zero-Root Abort (`RC = 12`):** `step_1000_index_roots()` aborts the batch job if fewer than **10** active `.app` bundles are indexed.
 5. **Max Sweep Cap (`RC = 12`):** `step_4000_sweep_expired()` refuses to execute if a run exceeds **15 items** or **2 GiB** without explicit `--force`.
 6. **Canonical Path Lock:** Resolves `std::fs::canonicalize()` and rejects symlinks before any move or `remove_dir_all`, asserting strict containment inside `$HOME/Library/` (for sweeps) or `~/.tgc_trash/` (for purges).
-7. **Archive-Before-Purge, Google Drive Backup Gate & Ledger `REORG`:** Before sweeping, `step_3900_reorg_ledger()` compacts `ledger.dat` (dropping ghost entries and deduplicating paths, keeping earliest `orphaned_epoch`). On `tgc sweep --execute`, `step_4300_compact_and_drop()` compresses each locked target into `~/.tgc_trash/<timestamp>_<name>.tar.gz` via native `/usr/bin/tar`, verifies a byte-for-byte backup to `~/Library/CloudStorage/GoogleDrive-*/My Drive/tgc_backups/` (or `--rclone-remote`) via `backup::step_4350_backup_to_gdrive()` (aborting with `RC = 12` before deletion if backup fails), and syncs `<ARCHIVE_FILENAME>|<ORIGINAL_ABS_PATH>` to `~/.tgc_trash/manifest.dat` before deleting. For the desktop mount, this verifies the readable local copy. Google Drive for Desktop handles cloud sync. `tgc restore` (`src/restore.rs`) extracts via `tar -xzf`, cleans `manifest.dat`, and pins `[P]`.
+7. **Archive and verify before deletion.** TGC uses native macOS tar to write a local archive and a versioned recovery record containing the home-relative path, archive size and SHA-256. It syncs the local metadata, preserving the legacy flat manifest. Cloud-backed apply verifies both objects by reading them through a named direct Google Drive rclone backend. A desktop-mounted copy is insufficient. Explicit `--no-backup` uses the same local archive format. Restore extracts into a private staging directory, saves protection and publishes with an exclusive rename. A failed restore keeps the archive and its record. Local purge removes the archive and its accompanying record and prunes the legacy manifest.
+8. **Recovery record.** The six UTF-8 lines are the version header `TGC-RECOVERY V1`, exact archive filename, nonzero logical archive length in bytes, SHA-256, transport (`local` or `drive-api`), and original path relative to home. Restore verifies the digest, member root, entry types, path confinement and destination availability before publishing. Keep the archive and its `.tgc-recovery` sibling together.
 8. **30-Day Soak Test:** Run `tgc check --execute` and audit `tgc status` for **30 days** before automating `tgc sweep --execute`.
 
 ---
@@ -71,7 +76,7 @@ tgc/
 
 ### Program Structure (COBOL Divisions)
 `src/main.rs` and core modules follow explicit COBOL division headers and numbered procedural paragraphs:
-* **IDENTIFICATION DIVISION:** Module-level doc header (`//! PROGRAM-ID: TGC-MAC`, `//! VERSION: y2026.7 SV v0.2.5`).
+* **IDENTIFICATION DIVISION:** Module-level doc header (`//! PROGRAM-ID: TGC-MAC`, `//! VERSION: y2026.8 SV v1.0.0-rc.1`).
 * **ENVIRONMENT DIVISION:** `FileDescriptors` mapping `LEDGER-FILE` (`ledger.dat`), `AUDIT-FILE` (`audit.log`), `IGNORE-FILE` (`ignore.dat`), and `TRASH-DIR` (`~/.tgc_trash`).
 * **DATA DIVISION (`WORKING-STORAGE`):** Fixed-width `LedgerRecord` with `PIC` clauses (`status: u8 // PIC X(01)`, `orphaned_epoch: u64 // PIC 9(10)`, `last_seen_epoch: u64 // PIC 9(10)`, `size_bytes: u64 // PIC 9(15)`, `identifier: String // PIC X(64)`, `path: PathBuf // PIC X(256)`).
 * **PROCEDURE DIVISION:** Sequential numbered paragraphs orchestrated via `src/jcl.rs` (`Job`, `Dd`, `Disp`, `Step`, `Cond`):

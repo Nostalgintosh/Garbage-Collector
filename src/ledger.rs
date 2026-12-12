@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-LEDGER
-//!   VERSION:      y2026.7 SV v0.2.5
+//!   VERSION:      y2026.8 SV v1.0.0-rc.1
 //!   REMARKS:      FIXED-WIDTH FLAT-FILE LEDGER (`ledger.dat`),
 //!                 IGNORE LIST (`ignore.dat`), AND 30-DAY TTL ENGINE.
 //!
@@ -521,12 +521,11 @@ impl Ledger {
 
             let matches_target = |candidate: &str| {
                 let canon_match = canon_path_lower.as_deref().is_some_and(|cp| {
-                    cp == candidate || cp.starts_with(&format!("{candidate}/"))
+                    Path::new(cp).starts_with(candidate)
                 });
-                candidate == path_lower
+                Path::new(&path_lower).starts_with(candidate)
                     || candidate == id_lower
                     || candidate == file_name_lower
-                    || path_lower.starts_with(&format!("{candidate}/"))
                     || id_lower.starts_with(&format!("{candidate}."))
                     || canon_match
             };
@@ -569,11 +568,11 @@ impl Ledger {
         if self.protected.remove(target).is_some() {
             return true;
         }
-        let target_norm = target.trim_end_matches('/');
+        let target_norm = target.trim_end_matches(std::path::is_separator);
         let key_match = self
             .protected
             .keys()
-            .find(|k| k.trim_end_matches('/') == target_norm)
+            .find(|k| k.trim_end_matches(std::path::is_separator) == target_norm)
             .cloned();
         if let Some(key) = key_match {
             return self.protected.remove(&key).is_some();
@@ -703,9 +702,13 @@ pub fn now_epoch_secs() -> u64 {
 }
 
 fn trim_trailing_slashes(s: &str) -> &str {
-    let trimmed = s.trim_end_matches('/');
-    if trimmed.is_empty() && !s.is_empty() { "/" } else { trimmed }
+    let trimmed = s.trim_end_matches(std::path::is_separator);
+    if trimmed.is_empty() && !s.is_empty() {
+        "/"
+    } else {
+        trimmed
     }
+}
 
 /// Rejects symlinked or non-regular destinations, writes to a unique `O_EXCL`
 /// temporary sibling, calls `sync_all()`, and atomically renames over `path`.
@@ -763,7 +766,10 @@ pub(crate) fn write_atomic_checked(path: &Path, content: &[u8]) -> io::Result<()
 }
 
 fn expand_tilde(target: &str, home: &Path) -> String {
-    if let Some(rest) = target.strip_prefix("~/") {
+    if let Some(rest) = target
+        .strip_prefix('~')
+        .and_then(|suffix| suffix.strip_prefix(std::path::is_separator))
+    {
         home.join(rest).to_string_lossy().into_owned()
     } else if target == "~" {
         home.to_string_lossy().into_owned()
@@ -1000,6 +1006,9 @@ mod tests {
     #[test]
     fn protect_with_trailing_slash_matches_directory_and_children() {
         let mut ledger = Ledger::default();
+        #[cfg(windows)]
+        let home = PathBuf::from(r"C:\Users\test");
+        #[cfg(not(windows))]
         let home = PathBuf::from("/Users/test");
         let dir = home.join("Library/Application Support/SomeTool");
         let child = dir.join("settings.json");

@@ -1,12 +1,12 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-CLI
-//!   VERSION:      y2026.7 SV v0.2.5
+//!   VERSION:      y2026.8 SV v1.0.0-rc.1
 //!   REMARKS:      ZERO-DEPENDENCY `std::env::args` PARM PARSER.
 //!
 //! DATA DIVISION.
 //!   WORKING-STORAGE SECTION.
-//!     01 WS-VERSION   PIC X(17) VALUE "y2026.7 SV v0.2.5".
+//!     01 WS-VERSION   PIC X(17) VALUE "y2026.8 SV v1.0.0-rc.1".
 //!     01 WS-COMMAND   (CHECK | STATUS | SWEEP | PROTECT | RESTORE | PURGE | HELP | VERSION).
 //!
 //! PROCEDURE DIVISION.
@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-pub const VERSION: &str = "y2026.7 SV v0.2.5";
+pub const VERSION: &str = "y2026.8 SV v1.0.0-rc.1";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cli {
@@ -39,6 +39,8 @@ pub enum Command {
         verbose: bool,
     },
     Sweep {
+        aged_caches: bool,
+        plan: Option<std::path::PathBuf>,
         execute: bool,
         force: bool,
         verbose: bool,
@@ -52,6 +54,11 @@ pub enum Command {
     },
     Restore {
         target: String,
+    },
+    RestoreList,
+    RestoreBackup {
+        target: String,
+        folder: std::path::PathBuf,
     },
     Purge {
         execute: bool,
@@ -228,6 +235,8 @@ fn parse_status(args: &[String], global_verbose: bool) -> Result<Command, CliErr
 }
 
 fn parse_sweep(args: &[String], global_verbose: bool) -> Result<Command, CliError> {
+    let mut aged_caches = false;
+    let mut plan = None;
     let mut execute = false;
     let mut force = false;
     let mut verbose = global_verbose;
@@ -238,6 +247,18 @@ fn parse_sweep(args: &[String], global_verbose: bool) -> Result<Command, CliErro
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
+            "--aged-caches" => {
+                aged_caches = true;
+                i += 1;
+            }
+            "--plan" => {
+                let value = args
+                    .get(i + 1)
+                    .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                    .ok_or_else(|| CliError::new("--plan needs a file path", None))?;
+                plan = Some(value.into());
+                i += 2;
+            }
             "--execute" => {
                 execute = true;
                 i += 1;
@@ -290,7 +311,7 @@ fn parse_sweep(args: &[String], global_verbose: bool) -> Result<Command, CliErro
                 return Err(CliError::new(
                     format!("unexpected argument `{other}` for `tgc sweep`"),
                     Some(
-                        "usage: tgc sweep [--execute] [--force] [--rclone-remote <REMOTE>] [--no-backup] [--verbose]"
+                        "usage: tgc sweep [--aged-caches [--plan FILE]] [--execute] [--force] [--rclone-remote <REMOTE>] [--no-backup] [--verbose]"
                             .to_string(),
                     ),
                 ));
@@ -298,7 +319,15 @@ fn parse_sweep(args: &[String], global_verbose: bool) -> Result<Command, CliErro
         }
     }
 
+    if plan.is_some() && !aged_caches || aged_caches && execute && plan.is_none() {
+        return Err(CliError::new(
+            "aged-cache apply requires a saved plan from an aged-cache preview",
+            Some("usage: tgc sweep --aged-caches --plan FILE [--execute]".to_owned()),
+        ));
+    }
     Ok(Command::Sweep {
+        aged_caches,
+        plan,
         execute,
         force,
         verbose,
@@ -370,13 +399,25 @@ fn parse_protect(args: &[String]) -> Result<Command, CliError> {
 fn parse_restore(args: &[String]) -> Result<Command, CliError> {
     let mut target: Option<String> = None;
     let mut after_double_dash = false;
-    for arg in args {
+    let mut folder = None;
+    if args == ["--list"] {
+        return Ok(Command::RestoreList);
+    }
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         if !after_double_dash && arg == "--" {
             after_double_dash = true;
             continue;
         }
         match arg.as_str() {
             "-h" | "--help" if !after_double_dash => return Ok(Command::Help),
+            "--backup-dir" if !after_double_dash && folder.is_none() => {
+                let value = args
+                    .next()
+                    .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                    .ok_or_else(|| CliError::new("--backup-dir needs a directory path", None))?;
+                folder = Some(value.into());
+            }
             other if !after_double_dash && other.starts_with('-') => {
                 return Err(CliError::new(
                     format!("unexpected flag `{other}` for `tgc restore`"),
@@ -408,7 +449,10 @@ fn parse_restore(args: &[String]) -> Result<Command, CliError> {
         )
     })?;
 
-    Ok(Command::Restore { target })
+    Ok(match folder {
+        Some(folder) => Command::RestoreBackup { target, folder },
+        None => Command::Restore { target },
+    })
 }
 
 fn parse_purge(args: &[String], global_verbose: bool) -> Result<Command, CliError> {
@@ -455,19 +499,23 @@ SUBCOMMANDS:
 MACOS SUBCOMMANDS:
     check      Index installed owners and scan ~/Library; --execute updates ledger.dat (never deletes)
     status     Inspect quarantined references (Q), protected rules (P), and TTL timers
-    sweep      Move expired references to ~/.tgc_trash/<ts>/ (defaults to --dry-run)
-    restore    Restore an item from ~/.tgc_trash/ back to its original path and mark it P
+    sweep      Archive eligible cache data in ~/.tgc_trash (defaults to preview)
+    restore --list                           List local archive IDs and paths
+    restore <archive-id-or-unique-query>     Restore from local trash and protect the path
+    restore --backup-dir <DIR> <archive-id>  Restore using a downloaded archive and recovery record
     purge      Permanently delete ~/.tgc_trash/ batches older than 7 days (defaults to --dry-run)
     protect    Pin a path, bundle ID, or app name with `'static` (P) lifetime
     help       Show this help message
     version    Print version information
 
 SWEEP / PURGE OPTIONS:
-    --execute                 Compact, back up to Google Drive, and drop (`sweep`) or erase (`purge`)
-    --force                   sweep: lift the 15-item / 2 GiB cap (30-day TTL always enforced)
-                              purge: skip the 7-day trash wait (safelist & P enforced)
-    --rclone-remote <REMOTE>  Headless rclone fallback remote (e.g. `gdrive:tgc_backups`)
-    --no-backup               Bypass Google Drive backup gate (local ~/.tgc_trash archive only)
+    --aged-caches             Select regular files in ~/Library/Caches last modified at least 365 days ago
+    --plan <FILE>             Save the preview to a new file; use that file when applying
+    --execute                 Apply sweep or purge; aged-cache apply requires a reviewed plan
+    --force                   sweep: lift the 15-item / 2 GiB cap (age limits always enforced)
+                              purge: skip the seven-day local archive wait
+    --rclone-remote <REMOTE>  Direct Google Drive rclone remote (e.g. `gdrive:tgc_backups`)
+    --no-backup               Use only the local archive (local ~/.tgc_trash archive only)
 
 PROTECT OPTIONS:
     --list     List all protected (`'static`) targets
@@ -502,6 +550,8 @@ mod tests {
         assert_eq!(
             cli.command,
             Command::Sweep {
+                aged_caches: false,
+                plan: None,
                 execute: false,
                 force: false,
                 verbose: false,
@@ -523,6 +573,8 @@ mod tests {
         assert_eq!(
             cli.command,
             Command::Sweep {
+                aged_caches: false,
+                plan: None,
                 execute: true,
                 force: false,
                 verbose: false,

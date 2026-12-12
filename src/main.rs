@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-MAC
-//!   VERSION:      y2026.7 SV v0.2.5
+//!   VERSION:      y2026.8 SV v1.0.0-rc.1
 //!   DATE-WRITTEN: 2026-12-02
 //!   REMARKS:      THE GARBAGE COLLECTOR (TGC) — MACOS EDITION.
 //!                 TREATS ~/Library METADATA LIKE RUST OWNERSHIP WITH A
@@ -37,12 +37,15 @@
 //! ======================================================================
 
 mod backup;
+#[cfg(target_os = "macos")]
+mod cache_cleanup;
 mod cache_preview;
 mod cli;
 mod diag;
 mod guard;
 mod jcl;
 mod ledger;
+mod recovery;
 mod restore;
 mod roots;
 mod scanner;
@@ -178,6 +181,33 @@ fn main() -> ExitCode {
 
             let mut state = JobState::init(home, parsed.ledger_path);
 
+            // Serialize CLI state changes across processes using the home directory descriptor.
+            #[cfg(target_os = "macos")]
+            let _state_lock = if matches!(
+                cmd,
+                Command::Check {
+                    write_ledger: true,
+                    ..
+                } | Command::Sweep { execute: true, .. }
+                    | Command::Protect { list: false, .. }
+                    | Command::Restore { .. }
+                    | Command::RestoreBackup { .. }
+                    | Command::Purge { execute: true, .. }
+            ) {
+                match std::fs::File::open(&state.home).and_then(|file| {
+                    file.try_lock().map_err(std::io::Error::from)?;
+                    Ok(file)
+                }) {
+                    Ok(lock) => Some(lock),
+                    Err(err) => {
+                        eprintln!("Could not acquire the TGC home lock: {err}");
+                        return ExitCode::from(RC_SEVERE_ERR);
+                    }
+                }
+            } else {
+                None
+            };
+
             match cmd {
                 Command::Check {
                     write_ledger,
@@ -185,6 +215,8 @@ fn main() -> ExitCode {
                 } => submit_check_job(&mut state, write_ledger, verbose, &printer),
                 Command::Status { verbose } => submit_status_job(&mut state, verbose, &printer),
                 Command::Sweep {
+                    aged_caches,
+                    plan,
                     execute,
                     force,
                     verbose,
@@ -196,14 +228,49 @@ fn main() -> ExitCode {
                             .ok()
                             .filter(|s| !s.trim().is_empty())
                     });
-                    submit_sweep_job(&mut state, execute, force, verbose, remote, !no_backup, &printer)
+                    if aged_caches {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let opts = SweepOptions {
+                                execute,
+                                force,
+                                check_lsof: true,
+                                require_backup: !no_backup,
+                                rclone_remote: remote,
+                            };
+                            return ExitCode::from(cache_cleanup::run(
+                                &mut state,
+                                &opts,
+                                plan.as_deref(),
+                                &printer,
+                            ));
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = plan;
+                            unreachable!("macOS cleanup backend required");
+                        }
+                    }
+                    submit_sweep_job(
+                        &mut state, execute, force, verbose, remote, !no_backup, &printer,
+                    )
                 }
                 Command::Protect {
                     target,
                     remove,
                     list,
                 } => submit_protect_job(&mut state, target, remove, list, &printer),
-                Command::Restore { target } => submit_restore_job(&mut state, target, &printer),
+                Command::Restore { target } => {
+                    submit_restore_job(&mut state, target, None, &printer)
+                }
+                Command::RestoreList => ExitCode::from(
+                    restore::list_local(&state.fds.trash_dir, &state.home)
+                        .err()
+                        .unwrap_or(RC_OK),
+                ),
+                Command::RestoreBackup { target, folder } => {
+                    submit_restore_job(&mut state, target, Some(folder), &printer)
+                }
                 Command::Purge {
                     execute,
                     force,
@@ -269,10 +336,7 @@ fn run_check_job<'a>(
             })
             .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
         )
-        .step(
-            Step::exec("STEP3000", "TGC-LEDGR", reconcile)
-            .cond(Cond::MaxRcLt(RC_SEVERE_ERR)),
-        )
+        .step(Step::exec("STEP3000", "TGC-LEDGR", reconcile).cond(Cond::MaxRcLt(RC_SEVERE_ERR)))
         .submit(state, verbose, printer)
         .max_cc
 }
@@ -347,14 +411,14 @@ fn submit_sweep_job(
                 {
                     return rc;
                 }
-                if execute && !force && s.owners.app_root_errors > 0 {
+                if execute && s.owners.app_root_errors > 0 {
                     printer.emit(
                         &Diagnostic::error(format!(
                             "refusing to sweep with incomplete .app owner index ({} unreadable app root or Info.plist error(s))",
                             s.owners.app_root_errors
                         ))
                         .code("E0109")
-                        .help("inspect unreadable app bundles with `tgc check --verbose`, or pass `--force` if intentional"),
+                        .help("resolve unreadable app bundles listed by `tgc check --verbose`"),
                     );
                     return RC_SEVERE_ERR;
                 }
@@ -424,7 +488,12 @@ fn submit_protect_job(
 }
 
 /// JCL-style Rust job deck: `//TGCREST  JOB CLASS=A,MSGCLASS=X`
-fn submit_restore_job(state: &mut JobState, target: String, printer: &Printer) -> ExitCode {
+fn submit_restore_job(
+    state: &mut JobState,
+    target: String,
+    backup: Option<PathBuf>,
+    printer: &Printer,
+) -> ExitCode {
     let report = Job::new("TGCREST", "TGC-MAC TRASH RESTORE & PROTECT")
         .class('A')
         .msgclass('X')
@@ -434,13 +503,24 @@ fn submit_restore_job(state: &mut JobState, target: String, printer: &Printer) -
         .dd(Dd::sysout("SYSPRINT"))
         .step(
             Step::exec("STEP5000", "TGC-REST", move |s: &mut JobState| {
-                match restore::step_5000_restore_archive(
-                    &target,
-                    &s.fds.trash_dir,
-                    &s.fds.ledger_file,
-                    &s.home,
-                    &s.fds.audit_file,
-                ) {
+                let result = if let Some(folder) = backup.as_deref() {
+                    restore::restore_backup(
+                        &target,
+                        folder,
+                        &s.fds.ledger_file,
+                        &s.home,
+                        &s.fds.audit_file,
+                    )
+                } else {
+                    restore::step_5000_restore_archive(
+                        &target,
+                        &s.fds.trash_dir,
+                        &s.fds.ledger_file,
+                        &s.home,
+                        &s.fds.audit_file,
+                    )
+                };
+                match result {
                     Ok(_) => RC_OK,
                     Err(rc) => rc,
                 }
@@ -756,7 +836,10 @@ fn step_3900_reorg_ledger(
     } else if verbose {
         printer.status(
             "Reorg",
-            &format!("ledger.dat already compact ({} active)", report.active_records),
+            &format!(
+                "ledger.dat already compact ({} active)",
+                report.active_records
+            ),
         );
     }
     RC_OK
@@ -836,10 +919,12 @@ fn step_4000_sweep_expired(state: &mut JobState, opts: SweepOptions, printer: &P
     for entry in &state.sweep.staged {
         if state.sweep.dry_run {
             printer.emit(
-                &Diagnostic::warning("would compact dangling reference to .tar.gz in ~/.tgc_trash (dry-run)")
-                    .code("W0201")
-                    .location(shorten_home(&entry.path, &state.home))
-                    .note(format!("size: {}", format_bytes(entry.size_bytes))),
+                &Diagnostic::warning(
+                    "would compact dangling reference to .tar.gz in ~/.tgc_trash (dry-run)",
+                )
+                .code("W0201")
+                .location(shorten_home(&entry.path, &state.home))
+                .note(format!("size: {}", format_bytes(entry.size_bytes))),
             );
         } else {
             printer.status(
@@ -878,8 +963,9 @@ fn step_4000_sweep_expired(state: &mut JobState, opts: SweepOptions, printer: &P
         );
         if !state.sweep.staged.is_empty() {
             printer.emit(
-                &Diagnostic::info("no files were modified (safe dry-run default)")
-                    .help("pass `tgc sweep --execute` to reversibly stage these items into ~/.tgc_trash"),
+                &Diagnostic::info("no files were modified (safe dry-run default)").help(
+                    "pass `tgc sweep --execute` to reversibly stage these items into ~/.tgc_trash",
+                ),
             );
         }
     } else {
@@ -901,7 +987,9 @@ fn step_4000_sweep_expired(state: &mut JobState, opts: SweepOptions, printer: &P
                     "reversible manifest updated at {}",
                     shorten_home(manifest, &state.home)
                 ))
-                .help("use `tgc restore <path-or-id>` to undo, or `tgc purge --execute` after 7 days"),
+                .help(
+                    "use `tgc restore <path-or-id>` to undo, or `tgc purge --execute` after 7 days",
+                ),
             );
         }
     }
@@ -940,8 +1028,14 @@ fn step_5000_report_status(state: &mut JobState, verbose: bool, printer: &Printe
     state.sysprint.orphans_tracked = state.ledger.quarantined.len();
     state.sysprint.reclaimable_bytes = total_bytes;
 
-    printer.status("FD LEDGER", &shorten_home(&state.fds.ledger_file, &state.home));
-    printer.status("FD IGNORE", &shorten_home(&state.fds.ignore_file, &state.home));
+    printer.status(
+        "FD LEDGER",
+        &shorten_home(&state.fds.ledger_file, &state.home),
+    );
+    printer.status(
+        "FD IGNORE",
+        &shorten_home(&state.fds.ignore_file, &state.home),
+    );
     printer.status("FD TRASH", &shorten_home(&state.fds.trash_dir, &state.home));
     printer.status(
         "Quarantine",
@@ -1038,7 +1132,10 @@ fn step_6000_manage_protect(
             );
         } else {
             for entry in state.ledger.protected.values() {
-                println!("  [P]  'static  {}", sanitize_terminal_text(&entry.identifier));
+                println!(
+                    "  [P]  'static  {}",
+                    sanitize_terminal_text(&entry.identifier)
+                );
             }
             for rule in &state.ledger.external_ignores {
                 println!("  [P]  ignore   {}", sanitize_terminal_text(rule));
@@ -1140,8 +1237,10 @@ fn step_8000_purge_trash(state: &mut JobState, opts: PurgeOptions, printer: &Pri
         );
         if report.purged_items > 0 {
             printer.emit(
-                &Diagnostic::info("no trashed files were permanently deleted (safe dry-run default)")
-                    .help("pass `tgc purge --execute` to permanently erase expired trash batches"),
+                &Diagnostic::info(
+                    "no trashed files were permanently deleted (safe dry-run default)",
+                )
+                .help("pass `tgc purge --execute` to permanently erase expired trash batches"),
             );
         }
     } else {
@@ -1202,7 +1301,8 @@ mod tests {
 
     #[test]
     fn partial_sweep_persists_ledger_when_subsequent_item_aborts_rc_12() {
-        let base = std::env::temp_dir().join(format!("tgc_partial_sweep_save_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("tgc_partial_sweep_save_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
 
         let first = base.join("Library/Caches/com.aaa.first");
@@ -1255,7 +1355,8 @@ mod tests {
 
     #[test]
     fn unreadable_ignore_file_aborts_rc_12_and_blocks_sweep() {
-        let base = std::env::temp_dir().join(format!("tgc_ignore_fail_closed_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("tgc_ignore_fail_closed_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
 
         let target = base.join("Library/Caches/com.protected.in.ignore");
@@ -1285,7 +1386,10 @@ mod tests {
         sweep_state.now = 1000 + DROP_TTL_SECS;
         let _ = submit_sweep_job(&mut sweep_state, true, true, false, None, false, &printer);
         assert_eq!(sweep_state.sysprint.final_rc, RC_SEVERE_ERR);
-        assert!(target.join("data.bin").exists(), "target must remain untouched");
+        assert!(
+            target.join("data.bin").exists(),
+            "target must remain untouched"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

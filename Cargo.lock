@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "tgc"
-version = "0.2.5"
+version = "1.0.0-rc.1"

@@ -1,123 +1,79 @@
-# The Garbage Collector (`tgc`) — macOS Edition
+# The Garbage Collector (`tgc`)
 
-[![BRIEF: Proprietary-Safe](https://img.shields.io/badge/BRIEF-Proprietary--Safe%20%28No%20Source%20Disclosure%29-2EA44F?style=flat-square)](./BRIEF.md)
+**Local release candidate `y2026.8 SV v1.0.0-rc.1`**
 
-**Version:** `y2026.7 SV v0.2.5` · **PROGRAM-ID:** `TGC-MAC`
-
-`tgc` treats the macOS filesystem like Rust's memory model, built with **COBOL division discipline**, a native **JCL-style Rust** batch job engine, **blast-radius circuit breakers**, **zero-crate Google Drive backup gating**, and **reversible `.tar.gz` trash staging**.
-
-> **Warning:** Never enable `tgc sweep --execute` in `launchd` until you have audited at least **30 days** of `tgc check --execute` and `tgc status` output and confirmed zero false positives against your active apps.
-
-## Highlights
-- **Zero External Crates:** Pure Rust `std` only (~480 KB stripped release binary; ceiling: 2.88 MB).
-- **Nested App & Vendor Indexing:** Recursively scans `/Applications` up to depth 3 (catching suites like `/Applications/Autodesk/maya2027/Maya.app`), indexes vendor names from `CFBundleIdentifier` and vendor folders, and protects Apple/macOS system paths (`com.apple.*`, `group.com.apple.*`, `CloudDocs`, `MobileSync`, `LaunchServices`, `Application Support/tgc`).
-- **Circuit Breakers & Safety Locks ([`src/guard.rs`](src/guard.rs) / `TGC-GUARD`):**
-  - **Zero-Root Abort (`step_1900_verify_root_floor`, `RC = 12`):** Aborts immediately if fewer than 10 active `.app` bundles are indexed.
-  - **Max Sweep Cap (`step_4100_check_sweep_cap`, `RC = 12`):** Refuses to sweep more than **15 items** or **2 GiB** in one run without `--force`, and feeds live reclaimable bytes into `SYSPRINT`.
-  - **Open-Handle Guard (`lsof`):** Skips paths with active file handles (`RC = 04`).
-  - **Canonical Path Lock (`step_4200_canonical_path_lock`, `RC = 12`):** Rejects symlinks before canonicalization, blocks `tgc`'s own state dir, and asserts strict containment inside `$HOME/Library/` (and `~/.tgc_trash/` for purge).
-- **Archive-Before-Purge, Google Drive Backup Gate & Ledger `REORG`:**
-  - `STEP3900 (TGC-REORG)` compacts `ledger.dat` before every sweep (dropping ghost entries that no longer exist on disk and deduplicating paths while preserving the earliest `orphaned_epoch`).
-  - `tgc sweep --execute` compacts each expired item into `~/.tgc_trash/<timestamp>_<name>.tar.gz` via native macOS `/usr/bin/tar` (zero extra crates, typically 60%–85% space reduction), runs `STEP4350 (TGC-BACKUP)` ([`src/backup.rs`](src/backup.rs)) to copy the archive and verify its contents through `~/Library/CloudStorage/GoogleDrive-*/My Drive/tgc_backups/` (or `--rclone-remote gdrive:tgc_backups`; aborts with `RC = 12` before deleting if backup fails), and syncs the restore record in `~/.tgc_trash/manifest.dat` before deleting. Verification through the local Google Drive mount confirms the readable copy. Cloud sync is handled by Google Drive for Desktop.
-  - `tgc restore <path-or-id>` ([`src/restore.rs`](src/restore.rs) `step_5000_restore_archive` + `step_5100_mark_protected`) extracts the latest matching `.tar.gz` archive back to its exact original path and automatically pins it `[P]` (Protected) in `ledger.dat`.
-  - `tgc purge --execute` permanently deletes trash archives older than **7 days** (or immediately with `--force`).
-- **COBOL & JCL-Style Rust (`src/jcl.rs`):** Declarative `Job`, `Dd`, `Disp`, `Step`, and `Cond` gates, fixed-width `LedgerRecord` (`ledger.dat`), JCL exit codes (`00` / `04` / `08` / `12`), and tabular `SYSPRINT` summary.
-
-## Platform support
-
-The macOS build supports the full quarantine, sweep, and restore workflow. On Linux and Windows the build supports read-only cache measurements. Cleanup commands are blocked until those platforms have their own ownership and recovery checks.
+TGC shows what space an application cache uses and which macOS cache files are eligible for reversible cleanup. This capture is from the release binary against a disposable home containing one old file and one newer file.
 
 ```text
-tgc cache-preview <application-directory>
+$ tgc --no-color sweep --aged-caches
+Would archive ~/Library/Caches/example-app/thumbnails/stale.bin (16 B) — last modified at least 365 days ago.
+1 eligible cache file(s), 16 logical bytes.
 ```
 
-Pass a single directory name. On macOS, TGC looks under `~/Library/Caches`. On Linux it uses an absolute `XDG_CACHE_HOME`, falling back to `~/.cache`. On Windows it measures the `Cache` subdirectory under `%LOCALAPPDATA%/<application-directory>`. The command shows logical file bytes and leaves the ledger untouched. It skips symlinks, Windows reparse points, and nested Unix filesystems.
+## Start with a read-only report
 
-## Build
+Build with Rust 1.89 or newer and run the binary from the checkout. Replace `example-app` with the application directory name as it appears on disk.
 
-```bash
-cargo build --release
+```sh
+cargo build --release --locked
+./target/release/tgc cache-preview example-app
 ```
 
-### Install (signed)
+| Platform | Report location | Available operations |
+| --- | --- | --- |
+| macOS | `~/Library/Caches/<app>` | Cache measurement, Library reports, cache sweep, restore and purge |
+| Linux | `$XDG_CACHE_HOME/<app>` or `~/.cache/<app>` | Read-only cache measurement |
+| Windows | `%LOCALAPPDATA%\<app>\Cache` | Read-only cache measurement using `tgc.exe` |
 
-```bash
-scripts/install.sh
+Measurements count logical file bytes. They skip symlinks, Windows reparse points and nested Unix filesystems. On macOS, run bare `tgc` in an interactive terminal to open Library Check, Ledger Status and Protected Rules. Press **1–3** to select a report, **↑/↓** or **k/j** to scroll, **Page Up/Down** to page, **B** to go back and **Q** to quit. The same read-only Library and ledger information is available through `tgc check` and `tgc status`. Application Support, Preferences, Containers and the other scanned Library categories outside Caches are report-only for cleanup.
+
+## Review and archive old macOS cache files
+
+The aged-cache preview selects regular files under `~/Library/Caches` whose last modification was at least 365 days ago. The rule applies to each file independently. New files in the same folder remain in place. TGC skips system paths, explicit protection rules, open files and paths it cannot safely access.
+
+To keep a path, pin the file or its containing directory before applying a preview. Quote a path beginning with `~/` so TGC can expand it.
+
+```sh
+tgc protect "~/Library/Caches/example-app/thumbnails/stale.bin"
+tgc protect --list
 ```
 
-Builds, signs with a stable identity (identifier `com.local.tgc`), and installs to `~/.local/bin/tgc`. macOS remembers privacy approvals by code signature; the default ad-hoc signature changes on every rebuild, so an unsigned reinstall re-prompts for access to other apps' data. A self-signed certificate named `tgc Local Code Signing` in the login keychain is enough (Keychain Access → Certificate Assistant → Create a Certificate, type *Code Signing*), or set `TGC_SIGN_IDENTITY`.
+Save the exact eligible paths to a new plan before applying. This preview writes only the plan file. Use a new filename when reviewing again.
 
-## Terminal interface
-
-Type `tgc` in an interactive macOS terminal to open the navy console menu.
-Press **1–3** to open a report directly, or use **↑/↓** or **k/j** and
-**Enter**. In a report, scroll with **↑/↓** or **k/j**, use **Page Up** and
-**Page Down** to skip a page, and press **B** to return. Press **Q** to quit. The frame follows the terminal as it resizes.
-Set `NO_COLOR=1` for a monochrome display.
-
-Library Check lists every dangling reference with permissions, link count,
-owner and group, modification time, and its full path and TGC status.
-`ENTRY B` shows the filesystem metadata size. `EST. B` estimates the
-contents, including files under a directory. Ledger Status lists every
-tracked entry with the saved estimate and time remaining, plus tracked and
-ready totals. Both screens show a combined estimate for identifiers with
-multiple entries. Protected Rules includes both ledger pins and ignore-file
-rules. Size is unavailable there because the scanner skips protected
-entries. Long paths wrap and remain readable in narrow terminals. The
-three views leave the ledger and files untouched.
-Use explicit subcommands for changes to the ledger, sweep, restore, or purge.
-Bare `tgc` with redirected input or output prints the usual CLI help.
-
-## 30-Day Soak Test & Usage
-
-```bash
-# 1. Run once daily for 30 days (updates ledger.dat without deleting anything)
-tgc check --execute
-
-# 2. Review quarantined [Q] and protected [P] entries, pinning any needed folders
-tgc status
-tgc protect "~/Library/Application Support/SomeTool"
-
-# 3. Preview expired items (safe --dry-run default)
-tgc sweep
-
-# 4. Compact to .tar.gz, back up to Google Drive, and drop expired originals
-tgc sweep --execute
-# (Or with headless rclone fallback:)
-tgc sweep --execute --rclone-remote gdrive:tgc_backups
-
-# 5. Undo a sweep if needed (extracts .tar.gz back + marks [P] Protected)
-tgc restore com.example.app
-
-# 6. Permanently erase ~/.tgc_trash/ archives older than 7 days
-tgc purge
-tgc purge --execute
+```sh
+tgc sweep --aged-caches --plan ./reviewed-caches.plan
+tgc sweep --aged-caches --plan ./reviewed-caches.plan --execute --rclone-remote gdrive:tgc_backups
 ```
 
-See [SPEC.md](SPEC.md) for the full technical specification.
+Apply considers only the saved paths. It rechecks the file and its directory chain and reports files that changed, opened or became protected. The normal limit is 15 items or 2 GiB. `--force` lifts that limit. Age, protection, reviewed paths and backup requirements still apply.
 
-## License
+The existing orphan workflow uses `tgc check --execute` to record candidates, `tgc status` to review the ledger, and `tgc sweep` to preview expired cache entries. Its 30-day wait starts when a missing owner is first recorded. Legacy sweep can archive a whole ownerless cache directory. Use the aged-cache option when you want to keep newer files within a directory. The bundled launchd example runs only the tracking check.
 
-<p>
-  <a href="./BRIEF.md">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./licenses/brief-logo-dark.svg">
-      <source media="(prefers-color-scheme: light)" srcset="./licenses/brief-logo.svg">
-      <img alt="BRIEF — Baseline Rights, Intent, and Explanation File" src="./licenses/brief-logo.svg" width="260">
-    </picture>
-  </a>
-</p>
+## Restore and retain backups
 
-> **SOURCE CODE DISCLOSURE NOTICE:**  
-> You **CAN** use, modify, and integrate this code into private or commercial projects **without showing your source code**, as long as you keep the original copyright and license notices.
+Each sweep writes a local archive and recovery record to `~/.tgc_trash`. Direct cloud backup requires a configured [Google Drive rclone remote](https://rclone.org/drive/) of type `drive`. TGC uploads the archive and its `.tgc-recovery` record and reads both back through rclone before removing the source. The Google Drive desktop mount can serve a local cached copy, so a readable mount does not satisfy this check. The recovery record identifies the original path relative to home and stores the archive length and SHA-256. Both files should stay together.
 
-This project is dual-licensed under **[MIT / Apache-2.0]** (choose the permissive track that fits your use case).
+Use `--no-backup` to opt into local-only recovery. Local archives become eligible for explicit purge after seven days. `tgc purge` previews that operation. `tgc purge --execute` permanently removes eligible local copies, and adding `--force` skips the wait. TGC leaves remote retention to your Drive account.
 
-**Before you use this code:**
-- **Commercial & internal use:** Permitted under all tracks.
-- **Closed-source distribution:** Permitted under **MIT** and **Apache 2.0** (no source code disclosure required).
-- **Attribution & notices:** You must retain the original copyright and license notices (and document modified files under Apache 2.0).
-- **Warranty:** Provided "as-is" with no liability.
+```sh
+tgc restore --list
+tgc restore '<exact-archive-id>'
+```
 
-👉 **[Read BRIEF.md](./BRIEF.md)** for the full plain-English compliance breakdown and track comparison before integrating this project.  
-⚖️ **Official Legal Texts:** [MIT](./licenses/MIT.txt) | [Apache 2.0](./licenses/APACHE-2.0.txt)
+Use the exact ID shown in the listing or in the sweep output, including the `.tar.gz` suffix. A unique legacy query still works. When a query matches several archives, TGC prints the IDs and waits for an explicit selection. Restore refuses to overwrite an existing destination and protects the restored path in the ledger.
+
+If local TGC state and archives are gone, download both members of the backup pair from your remote into the same directory. Restore to the same relative path under the current macOS home.
+
+```sh
+tgc restore --backup-dir ./downloaded-pair '<exact-archive-id>'
+```
+
+Older local archives still use their `manifest.dat` paths. A legacy backup with only a tar archive lacks TGC’s independent path record. When migrating legacy archives, preserve the matching local manifest.
+
+## Build, design and license
+
+The binary uses the Rust standard library and system tools. The optional [macOS installer](scripts/install.sh) signs it and installs it in `~/.local/bin`. For local testing, run directly from `target/release`.
+
+[Technical specification](SPEC.md) · [Design notes](docs/design-discussion.md) · [Changelog and release policy](CHANGELOG.md)
+
+Choose either [MIT](licenses/MIT.txt) or [Apache 2.0](licenses/APACHE-2.0.txt). [BRIEF](BRIEF.md) records license obligations and code provenance.

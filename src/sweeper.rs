@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SWEEPER
-//!   VERSION:      y2026.7 SV v0.2.5
+//!   VERSION:      y2026.8 SV v1.0.0-rc.1
 //!   REMARKS:      ARCHIVE-BEFORE-PURGE (`.tar.gz` COMPACTION VIA NATIVE
 //!                 `/usr/bin/tar`), GOOGLE DRIVE BACKUP GATE (`step_4350`),
 //!                 FLAT `~/.tgc_trash/manifest.dat`, TWO-TIER 7-DAY PURGE,
@@ -30,13 +30,14 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use crate::backup;
 use crate::guard;
 use crate::ledger::{parse_ascii_u64, write_atomic_checked, Ledger, LedgerRecord};
+use crate::recovery::{private_dir, private_new_file, Recovery};
 use crate::roots::OwnerIndex;
 use crate::scanner::{is_safelisted, SCAN_CATEGORIES};
 
@@ -101,161 +102,275 @@ fn sanitize_archive_component(name: &str) -> String {
     }
 }
 
-/// STEP 4300: COMPACT EXPIRED TARGET TO `.tar.gz`, BACKUP TO GOOGLE DRIVE (`STEP 4350`),
-/// APPEND FLAT `manifest.dat`, AND ONLY THEN REMOVE ORIGINAL.
-/// If Google Drive backup fails (and `require_backup` is true), returns `Err(12)` and
-/// leaves the original folder 100% untouched on disk.
+/// Snapshot a legacy whole-cache sweep target. The same tree must still be present
+/// after tar and after backup. Never traverse into other filesystems or past protection rules.
+fn legacy_tree(
+    target: &Path,
+    home: &Path,
+    protected: impl Fn(&Path, &str) -> bool,
+) -> io::Result<std::collections::BTreeMap<PathBuf, String>> {
+    let home = fs::canonicalize(home)?;
+    verify_safe_target(target, &home).map_err(io::Error::other)?;
+    let home_meta = fs::metadata(&home)?;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let mut snapshot = std::collections::BTreeMap::new();
+    let mut pending = vec![target.to_owned()];
+    while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path)?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.chars().any(char::is_control))
+            .ok_or_else(|| io::Error::other("cache entry name cannot be recorded"))?;
+        if protected(&path, name) {
+            return Err(io::Error::other(format!(
+                "protected item in cache tree: {path:?}"
+            )));
+        }
+        #[cfg(unix)]
+        if meta.dev() != home_meta.dev() || meta.uid() != home_meta.uid() {
+            return Err(io::Error::other(
+                "cache entry crosses a filesystem or ownership boundary",
+            ));
+        }
+        #[cfg(not(unix))]
+        let _ = &home_meta;
+        if !meta.is_symlink() && fs::canonicalize(&path)? != path {
+            return Err(io::Error::other("cache path changed during traversal"));
+        }
+        if meta.is_dir() {
+            for child in fs::read_dir(&path)? {
+                pending.push(child?.path());
+            }
+        } else if !meta.is_file() && !meta.is_symlink() {
+            return Err(io::Error::other("cache tree contains a non-regular entry"));
+        }
+        let identity = format!(
+            "{:?} {:?} {}",
+            meta.file_type(),
+            meta.modified()?,
+            meta.len()
+        );
+        #[cfg(unix)]
+        let identity = format!(
+            "{identity} {} {} {} {} {}",
+            meta.dev(),
+            meta.ino(),
+            meta.mode(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        );
+        snapshot.insert(path, identity);
+    }
+    Ok(snapshot)
+}
+
+#[cfg(all(test, target_os = "macos"))]
 pub fn step_4300_compact_and_drop(
-    locked_target: &Path,
+    target: &Path,
+    trash: &Path,
+    home: &Path,
+    now: u64,
+    require_backup: bool,
+    remote: Option<&str>,
+) -> Result<(String, u64), u8> {
+    let locked = guard::step_4200_canonical_path_lock(target, home)?;
+    archive_and_drop(&locked, trash, home, now, require_backup, remote, || Ok(()))
+}
+
+/// Archive and verify recovery before granting the caller permission to remove its source.
+pub fn archive_and_drop(
+    target: &Path,
     trash_dir: &Path,
-    home_dir: &Path,
+    home: &Path,
     timestamp: u64,
     require_backup: bool,
     rclone_remote: Option<&str>,
+    recheck_source: impl Fn() -> io::Result<()>,
 ) -> Result<(String, u64), u8> {
-    let target_str = locked_target.to_string_lossy();
-    if target_str.chars().any(char::is_control) {
-        eprintln!(
-            "error[GC017]: refusing to compact path containing control characters: {:?}",
-            locked_target
-        );
-        return Err(guard::RC_SEVERE);
-    }
-
-    fs::create_dir_all(trash_dir).map_err(|_| guard::RC_SEVERE)?;
-
-    let Some(name) = locked_target.file_name().and_then(|n| n.to_str()) else {
-        eprintln!(
-            "error[GC017]: target has missing or non-UTF-8 file name: {}",
-            locked_target.display()
-        );
-        return Err(guard::RC_SEVERE);
-    };
-    if name.is_empty() || name == "." || name == ".." {
-        eprintln!(
-            "error[GC017]: invalid target file name: {}",
-            locked_target.display()
-        );
-        return Err(guard::RC_SEVERE);
-    }
-    let target_str = locked_target.to_string_lossy();
-    if name.chars().any(|c| matches!(c, '\n' | '\r' | '\0'))
-        || target_str.chars().any(|c| matches!(c, '\n' | '\r' | '\0'))
-    {
-        eprintln!(
-            "error[GC018]: target name contains invalid line-break or NUL characters: {}",
-            locked_target.display()
-        );
-        return Err(guard::RC_SEVERE);
-    }
-    let safe_archive_stem = sanitize_archive_component(name);
-    let parent_dir = locked_target.parent().ok_or(guard::RC_SEVERE)?;
-
-    // Choose collision-free `<timestamp>_<name>.tar.gz` filename inside trash_dir.
-    // Use symlink_metadata so dangling symlinks are never overwritten by /usr/bin/tar.
-    let mut archive_name = format!("{timestamp}_{safe_archive_stem}.tar.gz");
-    let mut archive_path = trash_dir.join(&archive_name);
-    if fs::symlink_metadata(&archive_path).is_ok() {
-        let mut found = false;
-        for idx in 1u32..=10_000 {
-            let candidate = format!("{timestamp}_{safe_archive_stem}-{idx}.tar.gz");
-            let cand_path = trash_dir.join(&candidate);
-            if fs::symlink_metadata(&cand_path).is_err() {
-                archive_name = candidate;
-                archive_path = cand_path;
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            eprintln!(
-                "error[GC017]: exhausted archive collision slots for {}",
-                locked_target.display()
-            );
-            return Err(guard::RC_SEVERE);
-        }
-    }
-
-    // 1. Compress using native macOS tar (-C preserves relative folder/file name cleanly;
-    //    `--` prevents leading `-` filenames from being parsed as tar options).
-    let status = Command::new("/usr/bin/tar")
-        .args(["-czf"])
-        .arg(&archive_path)
-        .arg("-C")
-        .arg(parent_dir)
-        .arg("--")
-        .arg(name)
-        .status()
-        .map_err(|e| {
-            eprintln!(
-                "error[GC017]: failed to invoke /usr/bin/tar for {}: {e}",
-                locked_target.display()
-            );
-            guard::RC_SEVERE
-        })?;
-
-    if !status.success() || !archive_path.exists() {
-        let _ = fs::remove_file(&archive_path);
-        eprintln!(
-            "error[GC017]: compaction failed for {}",
-            locked_target.display()
-        );
-        return Err(guard::RC_SEVERE);
-    }
-
-    // 2. STEP 4350: Backup to Google Drive (HARD GATE — aborts deletion on error)
-    if require_backup {
-        if let Err(rc) =
-            backup::step_4350_backup_to_gdrive(&archive_path, home_dir, rclone_remote)
+    let result = (|| -> io::Result<_> {
+        let canonical_home = fs::canonicalize(home)?;
+        let relative = target
+            .strip_prefix(home)
+            .or_else(|_| target.strip_prefix(&canonical_home))
+            .map_err(|_| io::Error::other("source is outside home"))?;
+        let canonical_target = canonical_home.join(relative);
+        if fs::canonicalize(target)? != canonical_target || !relative.starts_with("Library/Caches")
         {
-            let _ = fs::remove_file(&archive_path);
-            return Err(rc);
+            return Err(io::Error::other(
+                "source is linked or outside Library/Caches",
+            ));
         }
-    }
-
-    let archive_bytes = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
-
-    // 3. Append `<ARCHIVE_FILENAME>|<ORIGINAL_ABS_PATH>` to flat `~/.tgc_trash/manifest.dat`
-    let manifest_path = trash_dir.join("manifest.dat");
-    if let Ok(meta) = fs::symlink_metadata(&manifest_path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            let _ = fs::remove_file(&archive_path);
-            eprintln!(
-                "error[GC018]: refusing to append to symlinked or non-regular manifest: {}",
-                manifest_path.display()
-            );
-            return Err(guard::RC_SEVERE);
+        let home = canonical_home;
+        let target = canonical_target;
+        recheck_source()?;
+        if relative
+            .to_str()
+            .is_none_or(|path| path.chars().any(char::is_control))
+        {
+            return Err(io::Error::other(
+                "source path cannot be recorded losslessly",
+            ));
         }
-    }
-    let mut manifest = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&manifest_path)
-        .map_err(|_| guard::RC_SEVERE)?;
-    writeln!(manifest, "{}|{}", archive_name, locked_target.display())
-        .map_err(|_| guard::RC_SEVERE)?;
-    manifest.sync_all().map_err(|err| {
-        eprintln!("error[GC018]: could not sync restore manifest: {err}");
+        let name = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("source name cannot be recorded losslessly"))?;
+        let remote = if require_backup {
+            Some(backup::require_drive(&home, rclone_remote)?)
+        } else {
+            None
+        };
+        match private_dir(trash_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        if !fs::symlink_metadata(trash_dir)?.file_type().is_dir() {
+            return Err(io::Error::other("trash must be a real directory"));
+        }
+        let trash_dir = fs::canonicalize(trash_dir)?;
+        let manifest_path = trash_dir.join("manifest.dat");
+        let manifest = match crate::recovery::regular_file(&manifest_path) {
+            Ok(_) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
+
+        // Random suffix keeps archives from different hosts distinct on the same remote.
+        let mut random = [0u8; 12];
+        fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+        let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut stem = sanitize_archive_component(name);
+        while stem.len() > 160 {
+            stem.pop();
+        }
+        let archive_name = format!("{timestamp}_{stem}-{nonce}.tar.gz");
+        let archive = trash_dir.join(&archive_name);
+        let partial = trash_dir.join(format!(".{archive_name}.partial"));
+        let output = private_new_file(&partial)?;
+        let packed = (|| {
+            let status = Command::new("/usr/bin/tar")
+                .args(["--one-file-system", "-czf", "-", "-C"])
+                .arg(
+                    target
+                        .parent()
+                        .ok_or_else(|| io::Error::other("missing source parent"))?,
+                )
+                .arg("--")
+                .arg(name)
+                .stdout(output.try_clone()?)
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other("tar could not archive the source"));
+            }
+            output.sync_all()?;
+            recheck_source()?;
+            crate::restore::validate_archive_members(&partial, name)
+                .map_err(|_| io::Error::other("archive cannot pass restore validation"))?;
+            fs::hard_link(&partial, &archive)
+        })();
+        let _ = fs::remove_file(&partial);
+        packed?;
+
+        let durable = (|| {
+            let recovery = Recovery::new(&archive, relative, remote.is_some())?;
+            let record = recovery.write(&trash_dir)?;
+            if let Some(remote) = remote {
+                backup::upload_verified(&archive, &record, remote)?;
+            }
+            // Keep the legacy manifest readable alongside the independent recovery record.
+            let mut opts = OpenOptions::new();
+            opts.append(true);
+            if !manifest {
+                opts.create_new(true);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+                #[cfg(target_os = "macos")]
+                opts.custom_flags(0x100 | 0x4); // O_NOFOLLOW | O_NONBLOCK
+            }
+            let mut manifest = opts.open(&manifest_path)?;
+            if !manifest.metadata()?.is_file() {
+                return Err(io::Error::other("trash manifest is not a regular file"));
+            }
+            manifest.write_all(format!("{archive_name}|{}\n", target.display()).as_bytes())?;
+            manifest.sync_all()?;
+            fs::File::open(&trash_dir)?.sync_all()?;
+            Ok(archive.metadata()?.len())
+        })();
+        if durable.is_err() {
+            // The source has not been touched. A partial remote upload is never counted.
+            let _ = fs::remove_file(crate::recovery::record_path(&trash_dir, &archive_name));
+            let _ = fs::remove_file(&archive);
+        }
+        Ok((archive_name, durable?))
+    })();
+    let (archive_name, bytes) = result.map_err(|err| {
+        eprintln!("error[GC017]: source retained at {:?}: {err}", target);
         guard::RC_SEVERE
     })?;
-
-    // 4. Only delete original AFTER compaction + Drive backup + manifest append succeed.
-    //    Re-stat without following symlinks to narrow the TOCTOU window after tar/upload.
-    let pre_delete_meta = fs::symlink_metadata(locked_target).map_err(|_| 8u8)?;
-    if pre_delete_meta.file_type().is_symlink() {
+    let drop_source = || -> io::Result<()> {
+        let parent = fs::canonicalize(
+            target
+                .parent()
+                .ok_or_else(|| io::Error::other("missing source parent"))?,
+        )?;
+        let parent_handle = crate::recovery::canonical_dir_handle(&parent)?;
+        recheck_source()?;
+        if !crate::recovery::same_directory_at(&parent_handle, &parent)? {
+            return Err(io::Error::other("source parent changed before removal"));
+        }
+        let meta = fs::symlink_metadata(target)?;
+        if meta.is_dir() {
+            fs::remove_dir_all(target)
+        } else if meta.is_file() {
+            remove_file_at(&parent_handle, target)
+        } else {
+            Err(io::Error::other(
+                "source is no longer a regular file or directory",
+            ))
+        }
+    };
+    drop_source().map_err(|error| {
         eprintln!(
-            "error[GC015]: refusing to delete target replaced by symlink: {}",
-            locked_target.display()
+            "warning[GC019]: source retained at {:?}: {error}; archive: {archive_name}",
+            target
         );
-        return Err(guard::RC_SEVERE);
-    }
-    if pre_delete_meta.is_dir() {
-        fs::remove_dir_all(locked_target).map_err(|_| 8u8)?;
-    } else {
-        fs::remove_file(locked_target).map_err(|_| 8u8)?;
-    }
+        crate::jcl::RC_PARTIAL_ERR
+    })?;
+    Ok((archive_name, bytes))
+}
 
-    Ok((archive_name, archive_bytes))
+fn remove_file_at(parent: &fs::File, target: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_int, CString};
+        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+        extern "C" {
+            fn unlinkat(dir: c_int, name: *const c_char, flags: c_int) -> c_int;
+        }
+        let name = target
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing file name"))?;
+        let name = CString::new(name.as_bytes())?;
+        // The directory handle and the basename remain live for this call.
+        if unsafe { unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (parent, target);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cleanup requires macOS",
+        ))
+    }
 }
 
 /// 1000-SWEEP-TO-TRASH
@@ -280,6 +395,12 @@ pub fn sweep(
     let mut stale_missing: Vec<PathBuf> = Vec::new();
 
     for entry in entries {
+        if !entry.path.starts_with(home.join("Library/Caches")) {
+            report
+                .skipped_safety
+                .push((entry, "outside the cache-only sweep scope".to_owned()));
+            continue;
+        }
         // The 30-day quarantine TTL is a hard constraint: `--force` only lifts the
         // TGC-GUARD sweep cap (step_4100), never the TTL.
         if !entry.is_expired(now) {
@@ -352,6 +473,18 @@ pub fn sweep(
             continue;
         }
 
+        if !opts.execute {
+            let protection = |path: &Path, name: &str| {
+                ledger.is_protected(path, name, home) || is_safelisted(name)
+            };
+            if let Err(reason) = guard::step_4200_canonical_path_lock(&entry.path, home)
+                .map_err(|_| io::Error::other("cache path lock failed"))
+                .and_then(|locked| legacy_tree(&locked, home, protection))
+            {
+                report.skipped_safety.push((entry, reason.to_string()));
+                continue;
+            }
+        }
         eligible.push(entry);
     }
 
@@ -412,16 +545,36 @@ pub fn sweep(
             }
         };
 
+        let protection =
+            |path: &Path, name: &str| ledger.is_protected(path, name, home) || is_safelisted(name);
+        let tree = match legacy_tree(&locked_path, home, protection) {
+            Ok(tree) => tree,
+            Err(err) => {
+                report.skipped_safety.push((entry, err.to_string()));
+                continue;
+            }
+        };
         let live_bytes = guard::dir_size_bytes(&locked_path);
 
         // STEP 4300 + 4350: COMPACT TO .tar.gz, BACKUP TO GDRIVE, APPEND manifest.dat, AND DROP
-        match step_4300_compact_and_drop(
+        match archive_and_drop(
             &locked_path,
             trash_dir,
             home,
             now,
             opts.require_backup,
             opts.rclone_remote.as_deref(),
+            || {
+                if opts.check_lsof && has_open_handles(&locked_path) {
+                    return Err(io::Error::other(
+                        "cache tree is open or could not be checked",
+                    ));
+                }
+                if legacy_tree(&locked_path, home, protection)? != tree {
+                    return Err(io::Error::other("cache tree changed during archival"));
+                }
+                Ok(())
+            },
         ) {
             Ok((archive_name, archive_bytes)) => {
                 report.manifest_path = Some(trash_dir.join("manifest.dat"));
@@ -452,8 +605,17 @@ pub fn sweep(
                 break;
             }
             Err(_) => {
-                let msg = "archived successfully, but failed to remove original (RC=08)".to_string();
-                log_audit(audit_file, now, true, "ERROR", live_bytes, &entry.path, &msg);
+                let msg =
+                    "archived successfully, but failed to remove original (RC=08)".to_string();
+                log_audit(
+                    audit_file,
+                    now,
+                    true,
+                    "ERROR",
+                    live_bytes,
+                    &entry.path,
+                    &msg,
+                );
                 report.errors.push((entry.path.clone(), msg));
             }
         }
@@ -493,7 +655,9 @@ pub fn verify_safe_target(path: &Path, home: &Path) -> Result<(), String> {
         return Err("target name contains disallowed control characters".to_string());
     }
     if is_safelisted(&entry_name) {
-        return Err(format!("`{entry_name}` is protected by the built-in safelist"));
+        return Err(format!(
+            "`{entry_name}` is protected by the built-in safelist"
+        ));
     }
 
     Ok(())
@@ -559,9 +723,10 @@ pub fn purge_trash(
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return report,
         Err(err) => {
-            report
-                .errors
-                .push((trash_dir.to_path_buf(), format!("cannot stat trash dir: {err}")));
+            report.errors.push((
+                trash_dir.to_path_buf(),
+                format!("cannot stat trash dir: {err}"),
+            ));
             report.guard_abort_rc = Some(guard::RC_SEVERE);
             return report;
         }
@@ -570,9 +735,10 @@ pub fn purge_trash(
     let entries = match fs::read_dir(trash_dir) {
         Ok(e) => e,
         Err(err) => {
-            report
-                .errors
-                .push((trash_dir.to_path_buf(), format!("cannot read trash dir: {err}")));
+            report.errors.push((
+                trash_dir.to_path_buf(),
+                format!("cannot read trash dir: {err}"),
+            ));
             return report;
         }
     };
@@ -610,7 +776,15 @@ pub fn purge_trash(
 
             let file_bytes = meta.len();
             if !opts.execute {
-                log_audit(audit_file, now, false, "WOULD_PURGE", file_bytes, &path, "dry-run");
+                log_audit(
+                    audit_file,
+                    now,
+                    false,
+                    "WOULD_PURGE",
+                    file_bytes,
+                    &path,
+                    "dry-run",
+                );
                 report.purged_items += 1;
                 report.bytes_freed = report.bytes_freed.saturating_add(file_bytes);
                 continue;
@@ -635,6 +809,14 @@ pub fn purge_trash(
                         &locked,
                         "7-day-archive-purged",
                     );
+                    let record = crate::recovery::record_path(trash_dir, &name);
+                    if let Err(err) = fs::remove_file(&record) {
+                        if err.kind() != io::ErrorKind::NotFound {
+                            report
+                                .errors
+                                .push((record, format!("failed to remove recovery record: {err}")));
+                        }
+                    }
                     purged_archive_names.insert(name);
                     report.purged_items += 1;
                     report.bytes_freed = report.bytes_freed.saturating_add(file_bytes);
@@ -659,7 +841,15 @@ pub fn purge_trash(
             }
             let batch_bytes = guard::dir_size_bytes(&path);
             if !opts.execute {
-                log_audit(audit_file, now, false, "WOULD_PURGE", batch_bytes, &path, "dry-run");
+                log_audit(
+                    audit_file,
+                    now,
+                    false,
+                    "WOULD_PURGE",
+                    batch_bytes,
+                    &path,
+                    "dry-run",
+                );
                 report.purged_items += 1;
                 report.bytes_freed = report.bytes_freed.saturating_add(batch_bytes);
                 continue;
@@ -673,7 +863,15 @@ pub fn purge_trash(
             };
             match fs::remove_dir_all(&locked) {
                 Ok(()) => {
-                    log_audit(audit_file, now, true, "PURGED", batch_bytes, &locked, "legacy-batch-purged");
+                    log_audit(
+                        audit_file,
+                        now,
+                        true,
+                        "PURGED",
+                        batch_bytes,
+                        &locked,
+                        "legacy-batch-purged",
+                    );
                     report.purged_items += 1;
                     report.bytes_freed = report.bytes_freed.saturating_add(batch_bytes);
                 }
@@ -724,7 +922,7 @@ pub fn purge_trash(
 }
 
 /// 6000-WRITE-AUDIT-RECORD
-fn log_audit(
+pub(crate) fn log_audit(
     audit_file: &Path,
     now: u64,
     execute: bool,
@@ -733,6 +931,9 @@ fn log_audit(
     path: &Path,
     detail: &str,
 ) {
+    if !execute {
+        return;
+    }
     if let Ok(meta) = fs::symlink_metadata(audit_file) {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return;
@@ -743,7 +944,11 @@ fn log_audit(
             return;
         }
     }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(audit_file) {
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(audit_file)
+    {
         let mode = if execute { "EXECUTE" } else { "DRY_RUN" };
         let clean_path = sanitize_audit_field(&path.to_string_lossy());
         let clean_detail = sanitize_audit_field(detail);
@@ -788,10 +993,6 @@ mod tests {
     fn sweep_compacts_flat_manifest_restores_and_purges_after_7_days() {
         let base = std::env::temp_dir().join(format!("tgc_flat_manifest_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        // Simulate macOS Google Drive for Desktop mount so STEP 4350 runs end-to-end
-        let gdrive_mount = base.join("Library/CloudStorage/GoogleDrive-example/My Drive");
-        fs::create_dir_all(&gdrive_mount).unwrap();
-
         let cache_target = base.join("Library/Caches/com.ghost.expired");
         fs::create_dir_all(&cache_target).unwrap();
         let payload = "INFO: cached orphan log entry\n".repeat(400);
@@ -800,14 +1001,18 @@ mod tests {
         let mut ledger = Ledger::default();
         ledger.reconcile(
             1000,
-            &[(cache_target.clone(), "com.ghost.expired".into(), payload.len() as u64)],
+            &[(
+                cache_target.clone(),
+                "com.ghost.expired".into(),
+                payload.len() as u64,
+            )],
         );
         let owners = OwnerIndex::default();
         let fds = FileDescriptors::resolve(&base, None);
         ledger.save(&fds.ledger_file).unwrap();
         let after_ttl = 1000 + DROP_TTL_SECS;
 
-        // 1. Execute compacts, backs up to Google Drive mount, writes manifest.dat, and removes original
+        // 1. Execute writes a local archive and independent recovery record before removing the source
         let exec = sweep(
             &mut ledger,
             &owners,
@@ -819,7 +1024,7 @@ mod tests {
                 execute: true,
                 force: false,
                 check_lsof: false,
-                require_backup: true,
+                require_backup: false,
                 rclone_remote: None,
             },
         );
@@ -829,14 +1034,10 @@ mod tests {
         assert_eq!(exec.staged.len(), 1);
         assert!(!cache_target.exists());
         assert!(exec.bytes_archived > 0 && exec.bytes_archived < payload.len() as u64);
-        let archive_name = format!("{after_ttl}_com.ghost.expired.tar.gz");
-        assert!(fds.trash_dir.join(&archive_name).exists());
-        assert!(
-            gdrive_mount.join("tgc_backups").join(&archive_name).exists(),
-            "Google Drive backup must contain archived .tar.gz"
-        );
         let manifest_text = fs::read_to_string(fds.trash_dir.join("manifest.dat")).unwrap();
-        assert!(manifest_text.contains(&format!("{archive_name}|")));
+        let (archive_name, _) = manifest_text.split_once('|').unwrap();
+        assert!(fds.trash_dir.join(archive_name).exists());
+        assert!(crate::recovery::record_path(&fds.trash_dir, archive_name).exists());
 
         // 2. Restore via `restore::step_5000_restore_archive`
         let restored = step_5000_restore_archive(
@@ -851,7 +1052,10 @@ mod tests {
             fs::canonicalize(&restored).unwrap(),
             fs::canonicalize(&cache_target).unwrap()
         );
-        assert_eq!(fs::read_to_string(cache_target.join("debug.log")).unwrap(), payload);
+        assert_eq!(
+            fs::read_to_string(cache_target.join("debug.log")).unwrap(),
+            payload
+        );
 
         let reloaded = Ledger::load(&fds.ledger_file).unwrap();
         assert!(reloaded.is_protected(&cache_target, "com.ghost.expired", &base));
@@ -872,7 +1076,7 @@ mod tests {
                 execute: true,
                 force: false,
                 check_lsof: false,
-                require_backup: true,
+                require_backup: false,
                 rclone_remote: None,
             },
         );
@@ -900,7 +1104,11 @@ mod tests {
         );
         assert_eq!(mature.guard_abort_rc, None);
         assert_eq!(mature.purged_items, 1);
-        assert!(!fds.trash_dir.join(format!("{after_ttl}_com.ghost.purgeable.tar.gz")).exists());
+        assert_eq!(
+            fs::read_dir(&fds.trash_dir).unwrap().count(),
+            1,
+            "purge should leave only manifest.dat",
+        );
         let manifest_after = fs::read_to_string(fds.trash_dir.join("manifest.dat")).unwrap();
         assert!(!manifest_after.contains("com.ghost.purgeable"));
 
@@ -916,7 +1124,10 @@ mod tests {
         fs::write(cache_target.join("keep.dat"), b"do-not-lose").unwrap();
 
         let mut ledger = Ledger::default();
-        ledger.reconcile(1000, &[(cache_target.clone(), "com.ghost.preserved".into(), 11)]);
+        ledger.reconcile(
+            1000,
+            &[(cache_target.clone(), "com.ghost.preserved".into(), 11)],
+        );
         let owners = OwnerIndex::default();
         let fds = FileDescriptors::resolve(&base, None);
         let after_ttl = 1000 + DROP_TTL_SECS;
@@ -939,7 +1150,10 @@ mod tests {
         );
         assert_eq!(report.guard_abort_rc, Some(RC_SEVERE));
         assert!(report.staged.is_empty());
-        assert!(cache_target.join("keep.dat").exists(), "original must remain untouched");
+        assert!(
+            cache_target.join("keep.dat").exists(),
+            "original must remain untouched"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -1046,9 +1260,15 @@ mod tests {
         fs::create_dir_all(&dash_dir).unwrap();
         fs::write(dash_dir.join("data.bin"), b"dash-payload").unwrap();
 
-        let (dash_arch, _) =
-            step_4300_compact_and_drop(&dash_dir, &fds.trash_dir, &base, 1_764_718_801, false, None)
-                .expect("leading-dash entry must compact without tar argument injection");
+        let (dash_arch, _) = step_4300_compact_and_drop(
+            &dash_dir,
+            &fds.trash_dir,
+            &base,
+            1_764_718_801,
+            false,
+            None,
+        )
+        .expect("leading-dash entry must compact without tar argument injection");
         assert!(!dash_dir.exists());
         assert!(fds.trash_dir.join(&dash_arch).exists());
 
@@ -1060,17 +1280,26 @@ mod tests {
             &fds.audit_file,
         )
         .expect("leading-dash entry must restore cleanly");
-        assert_eq!(restored_dash, dash_dir);
-        assert_eq!(fs::read(dash_dir.join("data.bin")).unwrap(), b"dash-payload");
+        assert_eq!(restored_dash, fs::canonicalize(dash_dir.clone()).unwrap());
+        assert_eq!(
+            fs::read(dash_dir.join("data.bin")).unwrap(),
+            b"dash-payload"
+        );
 
         // 2. Folder containing `|` must not corrupt `manifest.dat` delimiter splitting
         let pipe_dir = base.join("Library/Caches/App | Special");
         fs::create_dir_all(&pipe_dir).unwrap();
         fs::write(pipe_dir.join("note.txt"), b"pipe-payload").unwrap();
 
-        let (pipe_arch, _) =
-            step_4300_compact_and_drop(&pipe_dir, &fds.trash_dir, &base, 1_764_718_802, false, None)
-                .expect("pipe-containing entry must compact cleanly");
+        let (pipe_arch, _) = step_4300_compact_and_drop(
+            &pipe_dir,
+            &fds.trash_dir,
+            &base,
+            1_764_718_802,
+            false,
+            None,
+        )
+        .expect("pipe-containing entry must compact cleanly");
         assert!(
             !pipe_arch.contains('|'),
             "sanitized archive filename must not contain manifest delimiter `|`"
@@ -1085,8 +1314,11 @@ mod tests {
             &fds.audit_file,
         )
         .expect("pipe-containing entry must restore cleanly from manifest.dat");
-        assert_eq!(restored_pipe, pipe_dir);
-        assert_eq!(fs::read(pipe_dir.join("note.txt")).unwrap(), b"pipe-payload");
+        assert_eq!(restored_pipe, fs::canonicalize(pipe_dir.clone()).unwrap());
+        assert_eq!(
+            fs::read(pipe_dir.join("note.txt")).unwrap(),
+            b"pipe-payload"
+        );
 
         // 3. Control characters (newline) must be rejected to prevent manifest/audit injection
         let nl_path = base.join("Library/Caches/evil\n1764718800_fake.tar.gz|/tmp/pwn");
@@ -1134,8 +1366,12 @@ mod tests {
 
         let (archive_name, _) =
             step_4300_compact_and_drop(&dir, &trash_dir, &base, ts, false, None).unwrap();
-        assert_eq!(archive_name, format!("{ts}_com.active.app-1.tar.gz"));
-        assert!(!outside_victim.exists(), "dangling symlink target must never be created");
+        assert!(archive_name.starts_with(&format!("{ts}_com.active.app-")));
+        assert!(trash_dir.join(archive_name).is_file());
+        assert!(
+            !outside_victim.exists(),
+            "dangling symlink target must never be created"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1143,7 +1379,8 @@ mod tests {
     fn purge_trash_blocks_symlinked_trash_and_manifest_tmp_clobber_and_newline_names() {
         use std::os::unix::fs::symlink;
 
-        let base = std::env::temp_dir().join(format!("tgc_sweeper_hardening_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("tgc_sweeper_hardening_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
 
         // 1. Symlinked trash_dir must abort with RC=12 and preserve files in symlink target
@@ -1193,7 +1430,10 @@ mod tests {
             },
         );
         assert_eq!(report.purged_items, 1);
-        assert_eq!(fs::read_to_string(&clobber_target).unwrap(), "ORIGINAL_DATA");
+        assert_eq!(
+            fs::read_to_string(&clobber_target).unwrap(),
+            "ORIGINAL_DATA"
+        );
         let updated_manifest = fs::read_to_string(real_trash.join("manifest.dat")).unwrap();
         assert!(!updated_manifest.contains("1000_old.tar.gz"));
         assert!(updated_manifest.contains("9999999999_keep.tar.gz"));
@@ -1221,7 +1461,8 @@ mod tests {
         fs::create_dir_all(parent.join("orphan")).unwrap();
 
         let bad_target = parent.join(OsStr::from_bytes(b"bad_\xff_name"));
-        let res = step_4300_compact_and_drop(&bad_target, &trash, &base, 1_764_718_800, false, None);
+        let res =
+            step_4300_compact_and_drop(&bad_target, &trash, &base, 1_764_718_800, false, None);
         assert_eq!(res, Err(RC_SEVERE));
         assert!(
             !trash.join("1764718800_orphan.tar.gz").exists(),

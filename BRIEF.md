@@ -10,12 +10,12 @@
 > TGC is available under your choice of MIT or Apache 2.0. Both permit private and commercial use and closed-source distribution, subject to the terms of the chosen license.
 
 # BRIEF — Baseline Rights, Intent, & Explanation File
-**Release Version:** [`y2026.7 SV v0.2.5`](https://github.com/Nostalgintosh/Garbage-Collector/tree/v0.2.5)  
+**Candidate version** `y2026.8 SV v1.0.0-rc.1`<br>
 **Project:** The Garbage Collector (tgc)  
 **Copyright:** Copyright (c) 2026 Nostalgintosh  
 **Available License Tracks:** `MIT` | `Apache-2.0`  
 **SPDX Expression:** `MIT OR Apache-2.0`  
-**Governing Legal Text:** [License texts at the release commit](https://github.com/Nostalgintosh/Garbage-Collector/tree/89d87928e24e23ac83fa7a4adf023f808717a765/licenses)
+**Governing Legal Text:** [MIT](licenses/MIT.txt) and [Apache 2.0](licenses/APACHE-2.0.txt)
 
 ---
 
@@ -134,3 +134,10 @@ The release version update introduces no new dependencies, tools, or third-party
 - Reviewed `TGC-BACKUP` (`src/backup.rs`), `TGC-SCANNER` (`src/scanner.rs`), `TGC-LEDGER` (`src/ledger.rs`), `TGC-SWEEPER` (`src/sweeper.rs`), and `TGC-CLI` (`src/cli.rs`), along with regression tests on branch `bounty/daily-2026-12-11` (documented in [`docs/audits/2026-12-11-bounty-report.md`](docs/audits/2026-12-11-bounty-report.md)).
 - The update uses original Rust code and the Rust standard library only, invoking existing macOS platform utilities (`/usr/bin/tar`, `/usr/sbin/lsof`, `/usr/bin/plutil`, `/bin/stty`). Zero external crates, bundled tools, or third-party assets were added.
 - The governing `MIT` and `Apache-2.0` license texts in `/licenses/` and the `MIT OR Apache-2.0` Cargo license expression continue to apply without modification.
+
+### y2026.8 SV v1.0.0-rc.1
+
+- Reviewed the merged project changes from `312c747`, `bf613b5`, `d55d3b5`, `62bdcd7` and `9b896eb` against base `a59953a`. These are project-authored branches. Their commit history and reports remain in the repository. The 365-day selector builds on the project’s existing local prototype. [Bounty reports](docs/audits)
+- Reviewed the saved preview, file and directory confinement, restore workspace, independent recovery record, direct Drive readback, and fixture-only tests and console capture. These changes use project-authored Rust, shell fixture code and the standard library. The package adds zero external crates, bundled executables or imported assets.
+- macOS provides `tar`, `lsof` and `shasum` as separate tools. Cloud-backed cleanup still invokes user-installed rclone as a separate process. The review consulted its command contract and copied no source or other materials. [rclone license](https://rclone.org/licence/)
+- Reviewed the Cargo package metadata, root notice and both governing texts. The MIT track retains the copyright and permission notices. The Apache-2.0 track retains the license and applicable notices and requires marking modified files in distributed derivatives. The governing license files are unchanged. [OSI MIT text](https://opensource.org/license/mit) · [Apache 2.0 text](https://www.apache.org/licenses/LICENSE-2.0)
