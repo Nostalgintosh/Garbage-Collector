@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-ROOTS
-//!   VERSION:      y2026.3 SV v0.2.1
+//!   VERSION:      y2026.4 SV v0.2.2
 //!   REMARKS:      MACOS `.app` BUNDLE (BOUNDED DEPTH-3, D_TYPE PRUNED)
 //!                 & `$PATH` ACTIVE OWNER INDEXER.
 //!
@@ -33,10 +33,13 @@
 
 use std::collections::BTreeSet;
 use std::env;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Cap Info.plist reads at 4 MiB so a hostile or corrupt plist cannot OOM owner indexing.
+const MAX_PLIST_BYTES: usize = 4 * 1024 * 1024;
 
 // WORKING-STORAGE CONSTANTS
 /// Maximum directory depth inside `/Applications` (catches `/Applications/Vendor/Version/App.app`).
@@ -534,10 +537,22 @@ struct PlistMeta {
 }
 
 fn parse_info_plist(path: &Path) -> Result<PlistMeta, String> {
-    let raw = fs::read(path).map_err(|e| format!("unreadable Info.plist: {e}"))?;
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("unreadable Info.plist: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("refusing non-regular or symlinked Info.plist".to_string());
+    }
+    let file = File::open(path).map_err(|e| format!("unreadable Info.plist: {e}"))?;
+    let mut raw = Vec::new();
+    file.take((MAX_PLIST_BYTES as u64) + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("unreadable Info.plist: {e}"))?;
+    if raw.len() > MAX_PLIST_BYTES {
+        return Err("Info.plist exceeds 4 MiB limit".to_string());
+    }
+
     let xml = if raw.starts_with(b"bplist00") {
         let output = Command::new("/usr/bin/plutil")
-            .args(["-convert", "xml1", "-o", "-"])
+            .args(["-convert", "xml1", "-o", "-", "--"])
             .arg(path)
             .output()
             .map_err(|e| format!("plutil failed on Info.plist: {e}"))?;
@@ -554,38 +569,79 @@ fn parse_info_plist(path: &Path) -> Result<PlistMeta, String> {
 
 fn extract_plist_keys(xml: &str) -> PlistMeta {
     let mut meta = PlistMeta::default();
-    let mut cursor = xml;
+    let mut dict_depth: usize = 0;
+    let mut pos: usize = 0;
+    let bytes = xml.as_bytes();
 
-    while let Some(key_start) = cursor.find("<key>") {
-        let after_key_open = &cursor[key_start + 5..];
-        let Some(key_end) = after_key_open.find("</key>") else {
+    while pos < bytes.len() {
+        let Some(rel_lt) = xml[pos..].find('<') else {
             break;
         };
-        let key = after_key_open[..key_end].trim();
-        let after_key = &after_key_open[key_end + 6..];
+        let i = pos + rel_lt;
+        let rest = &xml[i..];
 
-        let target_field = match key {
-            "CFBundleIdentifier" => Some(&mut meta.bundle_id),
-            "CFBundleName" => Some(&mut meta.bundle_name),
-            "CFBundleDisplayName" => Some(&mut meta.display_name),
-            "CFBundleExecutable" => Some(&mut meta.executable),
-            _ => None,
-        };
-
-        if let Some(slot) = target_field {
-            if let Some(val) = parse_next_xml_string(after_key) {
-                *slot = Some(val);
+        // Skip XML comments so commented-out <key>/<dict> tags are ignored.
+        if rest.starts_with("<!--") {
+            if let Some(end) = rest.find("-->") {
+                pos = i + end + 3;
+                continue;
             }
+            break;
+        }
+        if rest.starts_with("<dict>") || rest.starts_with("<dict ") {
+            if let Some(gt) = rest.find('>') {
+                if !rest[..gt].ends_with('/') {
+                    dict_depth = dict_depth.saturating_add(1);
+                }
+                pos = i + gt + 1;
+                continue;
+            }
+            break;
+        }
+        if rest.starts_with("</dict>") {
+            dict_depth = dict_depth.saturating_sub(1);
+            pos = i + 7;
+            continue;
+        }
+        if dict_depth == 1 && rest.starts_with("<key>") {
+            let after_open = &rest[5..];
+            let Some(key_end) = after_open.find("</key>") else {
+                break;
+            };
+            let key = after_open[..key_end].trim();
+            let after_key = &after_open[key_end + 6..];
+
+            let target_field = match key {
+                "CFBundleIdentifier" => Some(&mut meta.bundle_id),
+                "CFBundleName" => Some(&mut meta.bundle_name),
+                "CFBundleDisplayName" => Some(&mut meta.display_name),
+                "CFBundleExecutable" => Some(&mut meta.executable),
+                _ => None,
+            };
+
+            if let Some(slot) = target_field {
+                if slot.is_none() {
+                    if let Some(val) = parse_next_xml_string(after_key) {
+                        *slot = Some(val);
+                    }
+                }
+            }
+            pos = i + 5 + key_end + 6;
+            continue;
         }
 
-        cursor = after_key;
+        pos = i + 1;
     }
 
     meta
 }
 
 fn parse_next_xml_string(s: &str) -> Option<String> {
-    let trimmed = s.trim_start();
+    let mut trimmed = s.trim_start();
+    while let Some(after_comment) = trimmed.strip_prefix("<!--") {
+        let end = after_comment.find("-->")?;
+        trimmed = after_comment[end + 3..].trim_start();
+    }
     if let Some(rest) = trimmed.strip_prefix("<string>") {
         let end = rest.find("</string>")?;
         return Some(decode_xml_entities(rest[..end].trim()));
@@ -594,11 +650,12 @@ fn parse_next_xml_string(s: &str) -> Option<String> {
 }
 
 fn decode_xml_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    // Decode &amp; LAST so &amp;lt; becomes &lt; instead of double-decoding to <.
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 pub fn strip_known_suffixes(name: &str) -> &str {
@@ -902,5 +959,48 @@ mod tests {
         assert!(!idx.has_owner("TooDeep"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plist_parser_ignores_nested_dicts_comments_and_avoids_double_unescape() {
+        let sample = r#"
+        <?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0">
+        <dict>
+            <!-- <key>CFBundleIdentifier</key><string>com.comment.fake</string> -->
+            <key>CFBundleIdentifier</key>
+            <string>com.real.App</string>
+            <key>CFBundleName</key>
+            <string>AT&amp;amp;lt;T</string>
+            <key>CFBundleDocumentTypes</key>
+            <array>
+                <dict>
+                    <key>CFBundleIdentifier</key>
+                    <string>com.nested.override</string>
+                    <key>CFBundleName</key>
+                    <string>NestedDocName</string>
+                </dict>
+            </array>
+        </dict>
+        </plist>
+        "#;
+        let meta = extract_plist_keys(sample);
+        assert_eq!(meta.bundle_id.as_deref(), Some("com.real.App"));
+        assert_eq!(meta.bundle_name.as_deref(), Some("AT&amp;lt;T"));
+
+        // Verify symlinked Info.plist is refused
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let base = std::env::temp_dir().join(format!("tgc_plist_sym_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(&base).unwrap();
+            let real = base.join("real.plist");
+            fs::write(&real, sample).unwrap();
+            let link = base.join("Info.plist");
+            symlink(&real, &link).unwrap();
+            assert!(parse_info_plist(&link).is_err());
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

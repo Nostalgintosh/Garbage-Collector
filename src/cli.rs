@@ -1,12 +1,12 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-CLI
-//!   VERSION:      y2026.3 SV v0.2.1
+//!   VERSION:      y2026.4 SV v0.2.2
 //!   REMARKS:      ZERO-DEPENDENCY `std::env::args` PARM PARSER.
 //!
 //! DATA DIVISION.
 //!   WORKING-STORAGE SECTION.
-//!     01 WS-VERSION   PIC X(17) VALUE "y2026.3 SV v0.2.1".
+//!     01 WS-VERSION   PIC X(17) VALUE "y2026.4 SV v0.2.2".
 //!     01 WS-COMMAND   (CHECK | STATUS | SWEEP | PROTECT | RESTORE | PURGE | HELP | VERSION).
 //!
 //! PROCEDURE DIVISION.
@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-pub const VERSION: &str = "y2026.3 SV v0.2.1";
+pub const VERSION: &str = "y2026.4 SV v0.2.2";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cli {
@@ -313,6 +313,12 @@ fn parse_protect(args: &[String]) -> Result<Command, CliError> {
                         Some("specify one path, bundle ID, or app name at a time".to_string()),
                     ));
                 }
+                if other.trim().is_empty() || other.chars().any(char::is_control) {
+                    return Err(CliError::new(
+                        "`tgc protect` target cannot be empty or contain control characters",
+                        Some("example: tgc protect com.example.app".to_string()),
+                    ));
+                }
                 target = Some(other.to_string());
             }
         }
@@ -348,6 +354,12 @@ fn parse_restore(args: &[String]) -> Result<Command, CliError> {
                     return Err(CliError::new(
                         format!("unexpected extra target `{other}`"),
                         Some("specify one trashed path or identifier to restore".to_string()),
+                    ));
+                }
+                if other.trim().is_empty() || other.chars().any(char::is_control) {
+                    return Err(CliError::new(
+                        "`tgc restore` query cannot be empty or contain control characters",
+                        Some("example: tgc restore ~/Library/Caches/com.example.app".to_string()),
                     ));
                 }
                 target = Some(other.to_string());
@@ -557,5 +569,15 @@ mod tests {
         let cli = parse_args(&s(&["--ledger", "/tmp/test.dat", "status", "-v"])).unwrap();
         assert_eq!(cli.ledger_path, Some(PathBuf::from("/tmp/test.dat")));
         assert_eq!(cli.command, Command::Status { verbose: true });
+    }
+
+    #[test]
+    fn protect_and_restore_reject_empty_whitespace_and_control_char_inputs() {
+        assert!(parse_args(&s(&["protect", ""])).is_err());
+        assert!(parse_args(&s(&["protect", "   "])).is_err());
+        assert!(parse_args(&s(&["protect", "com.evil\nline"])).is_err());
+        assert!(parse_args(&s(&["restore", ""])).is_err());
+        assert!(parse_args(&s(&["restore", "   "])).is_err());
+        assert!(parse_args(&s(&["restore", "com.evil\x1b[31m"])).is_err());
     }
 }

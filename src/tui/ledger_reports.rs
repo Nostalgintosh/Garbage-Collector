@@ -36,6 +36,10 @@ fn load_report(format_report: fn(&JobState, &mut ReportBody) -> u8) -> Report {
     Report::from_rc(rc, body)
 }
 
+fn format_epoch(epoch: u64) -> String {
+    i64::try_from(epoch).map(local_time).unwrap_or_else(|_| String::from("?"))
+}
+
 fn format_status(state: &JobState, text: &mut ReportBody) -> u8 {
     let mut entries: Vec<_> = state.ledger.quarantined.values().collect();
     entries.sort_by_key(|entry| (std::cmp::Reverse(entry.size_bytes), &entry.path));
@@ -58,10 +62,14 @@ fn format_status(state: &JobState, text: &mut ReportBody) -> u8 {
         let mut detail = format!(
             "ID: {}  |  First seen: {}  |  Last seen: {}",
             escape_controls(&entry.identifier),
-            local_time(entry.orphaned_epoch as i64),
-            local_time(entry.last_seen_epoch as i64),
+            format_epoch(entry.orphaned_epoch),
+            format_epoch(entry.last_seen_epoch),
         );
-        append_identifier_total(&mut detail, totals[&entry.identifier.as_str()]);
+        let id_total = totals
+            .get(entry.identifier.as_str())
+            .copied()
+            .unwrap_or((1, entry.size_bytes));
+        append_identifier_total(&mut detail, id_total);
         rows.push(ListingRow {
             fields: [
                 if is_ready {
@@ -134,7 +142,7 @@ fn format_protected(state: &JobState, text: &mut ReportBody) -> u8 {
             rule(
                 "Ledger pin",
                 &pin.identifier,
-                local_time(pin.orphaned_epoch as i64),
+                format_epoch(pin.orphaned_epoch),
             )
         })
         .chain(

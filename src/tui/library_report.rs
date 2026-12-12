@@ -39,7 +39,14 @@ fn format_listing(state: &JobState, diagnostics: &str) -> ReportBody {
     let mut total_bytes: u64 = 0;
     for finding in &scan.dangling {
         total_bytes = total_bytes.saturating_add(finding.size_bytes);
-        eligible += usize::from(state.ledger.quarantined[&finding.path].is_expired(state.now));
+        if state
+            .ledger
+            .quarantined
+            .get(&finding.path)
+            .is_some_and(|record| record.is_expired(state.now))
+        {
+            eligible += 1;
+        }
     }
     let mut text = ReportBody::with_diagnostics(diagnostics);
     let _ = writeln!(
@@ -82,26 +89,31 @@ fn format_listing(state: &JobState, diagnostics: &str) -> ReportBody {
     let mut groups = BTreeMap::new();
     for finding in &scan.dangling {
         let meta = &finding.metadata;
-        let record = &state.ledger.quarantined[&finding.path];
+        let record = state.ledger.quarantined.get(&finding.path);
         let owner = users
             .entry(meta.uid())
             .or_insert_with(|| user_name(meta.uid()));
         let group = groups
             .entry(meta.gid())
             .or_insert_with(|| group_name(meta.gid()));
-        let gate = if record.is_expired(state.now) {
-            String::from("Eligible for trash staging")
-        } else {
-            format!(
+        let is_expired = record.is_some_and(|r| r.is_expired(state.now));
+        let gate = match record {
+            Some(r) if r.is_expired(state.now) => String::from("Eligible for trash staging"),
+            Some(r) => format!(
                 "Grace period: {} remaining",
-                format_duration(record.remaining_secs(state.now))
-            )
+                format_duration(r.remaining_secs(state.now))
+            ),
+            None => String::from("Newly observed (not yet in ledger)"),
         };
         let mut detail = format!(
             "TGC: {}  |  No active owner found  |  {gate}",
             escape_controls(&finding.identifier),
         );
-        append_identifier_total(&mut detail, totals[&finding.identifier.as_str()]);
+        let id_total = totals
+            .get(finding.identifier.as_str())
+            .copied()
+            .unwrap_or((1, finding.size_bytes));
+        append_identifier_total(&mut detail, id_total);
         rows.push(ListingRow {
             fields: [
                 mode_string(meta.mode()),
@@ -114,7 +126,7 @@ fn format_listing(state: &JobState, diagnostics: &str) -> ReportBody {
                 escape_controls(&finding.path.to_string_lossy()),
             ],
             detail: Some(detail),
-            attention: record.is_expired(state.now),
+            attention: is_expired,
         });
     }
     append_listing(

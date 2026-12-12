@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-LEDGER
-//!   VERSION:      y2026.3 SV v0.2.1
+//!   VERSION:      y2026.4 SV v0.2.2
 //!   REMARKS:      FIXED-WIDTH FLAT-FILE LEDGER (`ledger.dat`),
 //!                 IGNORE LIST (`ignore.dat`), AND 30-DAY TTL ENGINE.
 //!
@@ -35,10 +35,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Hard read caps to prevent OOM DoS on corrupted or hostile flat files.
+const MAX_LEDGER_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+const MAX_IGNORE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+/// Maximum values representable in fixed-width PIC 9(10) and PIC 9(15) columns.
+const MAX_PIC10_EPOCH: u64 = 9_999_999_999;
+const MAX_PIC15_BYTES: u64 = 999_999_999_999_999;
+static LEDGER_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // ======================================================================
 // DATA DIVISION — WORKING-STORAGE SECTION
@@ -152,13 +161,17 @@ impl LedgerRecord {
 
     /// Formats the record using COBOL fixed-width `PIC` columns:
     /// `X(01) 9(10) 9(10) 9(15) X(64) | PATH`
+    /// Clamps numeric fields to their fixed PIC column width so a malformed epoch or size
+    /// can never shift column offsets and permanently corrupt `ledger.dat`.
     pub fn to_fixed_line(&self) -> String {
         let status_ch = self.status as char;
+        let orphaned = self.orphaned_epoch.min(MAX_PIC10_EPOCH);
+        let last_seen = self.last_seen_epoch.min(MAX_PIC10_EPOCH);
+        let size = self.size_bytes.min(MAX_PIC15_BYTES);
         let id_esc = escape_field(&self.identifier);
         let path_esc = escape_field(&self.path.to_string_lossy());
         format!(
-            "{status_ch} {:010} {:010} {:015} {:<64} | {path_esc}",
-            self.orphaned_epoch, self.last_seen_epoch, self.size_bytes, id_esc
+            "{status_ch} {orphaned:010} {last_seen:010} {size:015} {id_esc:<64} | {path_esc}"
         )
     }
 
@@ -295,10 +308,22 @@ pub struct Ledger {
 impl Ledger {
     /// 1000-LOAD-LEDGER-FILE
     pub fn load(path: &Path) -> Result<Self, LedgerError> {
-        if !path.exists() {
+        if fs::symlink_metadata(path).is_err() {
             return Ok(Self::default());
         }
-        let content = fs::read_to_string(path)?;
+        let file = File::open(path)?;
+        let mut buf = Vec::new();
+        file.take((MAX_LEDGER_BYTES as u64) + 1).read_to_end(&mut buf)?;
+        if buf.len() > MAX_LEDGER_BYTES {
+            return Err(LedgerError::Corrupted {
+                line: 1,
+                detail: "ledger.dat exceeds 64 MiB safety limit".to_string(),
+            });
+        }
+        let content = String::from_utf8(buf).map_err(|e| LedgerError::Corrupted {
+            line: 1,
+            detail: format!("ledger.dat is not valid UTF-8: {e}"),
+        })?;
         let mut ledger = Self::default();
         let mut saw_header = false;
 
@@ -358,10 +383,20 @@ impl Ledger {
 
     /// 3000-LOAD-IGNORE-FILE — Loads optional line-oriented patterns from `FD IGNORE-FILE`.
     pub fn load_ignore_file(&mut self, path: &Path) -> io::Result<usize> {
-        if !path.exists() {
+        if fs::symlink_metadata(path).is_err() {
             return Ok(0);
         }
-        let content = fs::read_to_string(path)?;
+        let file = File::open(path)?;
+        let mut buf = Vec::new();
+        file.take((MAX_IGNORE_BYTES as u64) + 1).read_to_end(&mut buf)?;
+        if buf.len() > MAX_IGNORE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ignore.dat exceeds 4 MiB safety limit",
+            ));
+        }
+        let content = String::from_utf8(buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let mut count = 0usize;
         for line in content.lines() {
             let trimmed = line.trim();
@@ -375,26 +410,61 @@ impl Ledger {
         Ok(count)
     }
 
-    /// 2000-SAVE-LEDGER-ATOMIC — Atomic write to sibling `.tmp`, `sync_all()`, and `rename()`.
+    /// 2000-SAVE-LEDGER-ATOMIC — Refuses symlinked targets, writes to an exclusive unique
+    /// sibling temp file (`O_EXCL`), `sync_all()`, and atomically `rename()`.
     pub fn save(&self, path: &Path) -> Result<(), LedgerError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(LedgerError::Io(io::Error::other(format!(
+                    "refusing to overwrite symlinked ledger: {}",
+                    path.display()
+                ))));
+            }
         }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
 
-        let tmp_path = path.with_extension("dat.tmp");
-        let mut file = File::create(&tmp_path)?;
-        writeln!(file, "{LEDGER_HEADER}")?;
-
-        for record in self.protected.values() {
-            writeln!(file, "{}", record.to_fixed_line())?;
+        let pid = std::process::id();
+        let mut created = None;
+        for _ in 0..64 {
+            let seq = LEDGER_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".ledger-{pid}-{seq}.dat.tmp"));
+            match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(LedgerError::Io(e)),
+            }
         }
-        for record in self.quarantined.values() {
-            writeln!(file, "{}", record.to_fixed_line())?;
-        }
+        let (tmp_path, mut file) = created.ok_or_else(|| {
+            LedgerError::Io(io::Error::other("could not create unique temporary ledger file"))
+        })?;
 
-        file.sync_all()?;
+        let write_result = (|| -> io::Result<()> {
+            writeln!(file, "{LEDGER_HEADER}")?;
+            for record in self.protected.values() {
+                writeln!(file, "{}", record.to_fixed_line())?;
+            }
+            for record in self.quarantined.values() {
+                writeln!(file, "{}", record.to_fixed_line())?;
+            }
+            file.sync_all()
+        })();
+
         drop(file);
-        fs::rename(&tmp_path, path)?;
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(LedgerError::Io(err));
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(LedgerError::Io(err));
+        }
         Ok(())
     }
 
@@ -441,8 +511,13 @@ impl Ledger {
     }
 
     pub fn protect(&mut self, target: String, now: u64, home: &Path) -> (bool, usize) {
-        let record = LedgerRecord::new_protected(target.clone(), now);
-        let inserted = self.protected.insert(target, record).is_none();
+        let trimmed = target.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return (false, 0);
+        }
+        let clean = trimmed.to_string();
+        let record = LedgerRecord::new_protected(clean.clone(), now);
+        let inserted = self.protected.insert(clean, record).is_none();
 
         let to_remove: Vec<PathBuf> = self
             .quarantined
@@ -812,5 +887,47 @@ mod tests {
             ledger.is_protected(&child, "settings.json", &home),
             "trailing-slash protect rule must match child paths"
         );
+    }
+
+    #[test]
+    fn ledger_rejects_empty_protect_clamps_overflowing_fields_and_blocks_symlink_save() {
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("tgc_ledger_bh2_{pid}"));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Empty or control-char protect targets must be ignored rather than bricking ledger.dat
+        let mut ledger = Ledger::default();
+        assert_eq!(ledger.protect("".into(), 1000, &base), (false, 0));
+        assert_eq!(ledger.protect("   ".into(), 1000, &base), (false, 0));
+        assert_eq!(ledger.protect("bad\nline".into(), 1000, &base), (false, 0));
+        assert!(ledger.protected.is_empty());
+
+        // 2. Oversized epoch / size_bytes must clamp to PIC column widths and still round-trip cleanly
+        let huge = LedgerRecord::new_quarantined(
+            base.join("Library/Caches/com.huge.app"),
+            "com.huge.app".into(),
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+        );
+        let line = huge.to_fixed_line();
+        let parsed = LedgerRecord::from_fixed_line(&line, 2).unwrap();
+        assert_eq!(parsed.orphaned_epoch, MAX_PIC10_EPOCH);
+        assert_eq!(parsed.size_bytes, MAX_PIC15_BYTES);
+
+        // 3. Ledger::save must refuse to overwrite a symlinked ledger path
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let victim = base.join("victim.txt");
+            fs::write(&victim, "keep-me").unwrap();
+            let link = base.join("ledger.dat");
+            symlink(&victim, &link).unwrap();
+            assert!(ledger.save(&link).is_err());
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
