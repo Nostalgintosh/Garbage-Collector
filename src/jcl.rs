@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-JCL
-//!   VERSION:      y2026.5 SV v0.2.3
+//!   VERSION:      y2026.6 SV v0.2.4
 //!   REMARKS:      JCL-STYLE RUST BATCH JOB ENGINE (`Job`, `Dd`, `Step`, `Cond`).
 //!                 PROVIDES DECLARATIVE JOB CARDS, DD ALLOCATIONS, COND GATING,
 //!                 AND MAXCC RETURN-CODE PROPAGATION IN PURE RUST `std`.

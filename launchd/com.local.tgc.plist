@@ -8,11 +8,11 @@
     <key>ProgramArguments</key>
     <array>
         <!-- launchd does not expand ~ or $HOME, so /bin/sh resolves the per-user install
-             at ~/.local/bin/tgc. Edit the path if tgc is installed elsewhere.
-             Unattended runs only ever use `check --execute` (never `sweep`). -->
+             at ~/.local/bin/tgc and writes logs privately under ~/Library/Logs/tgc/
+             (never world-writable /tmp). Unattended runs only ever use `check --execute`. -->
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>exec "$HOME/.local/bin/tgc" check --execute --no-color</string>
+        <string>umask 077; logdir="$HOME/Library/Logs/tgc"; mkdir -p "$logdir"; [ ! -L "$logdir" ] &amp;&amp; [ ! -L "$logdir/tgc.stdout.log" ] &amp;&amp; [ ! -L "$logdir/tgc.stderr.log" ] &amp;&amp; exec "$HOME/.local/bin/tgc" check --execute --no-color &gt;&gt;"$logdir/tgc.stdout.log" 2&gt;&gt;"$logdir/tgc.stderr.log"</string>
     </array>
 
     <!-- Run once every hour (3600 seconds) to track newly dangling references -->
@@ -27,11 +27,5 @@
 
     <key>LowPriorityIO</key>
     <true/>
-
-    <key>StandardOutPath</key>
-    <string>/tmp/com.local.tgc.stdout.log</string>
-
-    <key>StandardErrorPath</key>
-    <string>/tmp/com.local.tgc.stderr.log</string>
 </dict>
 </plist>

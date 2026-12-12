@@ -347,11 +347,30 @@ fn read_key(input: &mut impl Read) -> io::Result<Key> {
         b'k' => Key::Up,
         b'j' => Key::Down,
         27 => match bytes.next().transpose()? {
-            Some(b'[' | b'O') => match bytes.next().transpose()? {
+            Some(b'[') => {
+                let mut seq = [0u8; 16];
+                let mut len = 0usize;
+                while len < seq.len() {
+                    let Some(next) = bytes.next().transpose()? else {
+                        break;
+                    };
+                    seq[len] = next;
+                    len += 1;
+                    if (0x40..=0x7E).contains(&next) {
+                        break;
+                    }
+                }
+                match &seq[..len] {
+                    b"A" => Key::Up,
+                    b"B" => Key::Down,
+                    b"5~" => Key::PageUp,
+                    b"6~" => Key::PageDown,
+                    _ => Key::Other,
+                }
+            }
+            Some(b'O') => match bytes.next().transpose()? {
                 Some(b'A') => Key::Up,
                 Some(b'B') => Key::Down,
-                Some(b'5') if bytes.next().transpose()? == Some(b'~') => Key::PageUp,
-                Some(b'6') if bytes.next().transpose()? == Some(b'~') => Key::PageDown,
                 _ => Key::Other,
             },
             Some(b'q' | b'Q' | 3 | 4) => Key::Quit,
@@ -661,5 +680,18 @@ mod tests {
         assert!(!frame.text.contains("\x1b[31m"));
         assert!(!frame.text.contains('\x07'));
         assert!(frame.text.contains("safe "));
+    }
+
+    use std::io::Cursor;
+
+    #[test]
+    fn read_key_drains_parameterized_csi_sequences_without_leaking_digits() {
+        // Alt+Up (`\x1b[1;3A`) followed by Shift+PageUp (`\x1b[5;2~`) followed by `q`
+        // Previously leaked `3` and `2`, triggering `Key::Choose(2)` and `Key::Choose(1)`.
+        let mut input = Cursor::new(b"\x1b[1;3A\x1b[5;2~\x1b[5~q");
+        assert!(matches!(read_key(&mut input).unwrap(), Key::Other));
+        assert!(matches!(read_key(&mut input).unwrap(), Key::Other));
+        assert!(matches!(read_key(&mut input).unwrap(), Key::PageUp));
+        assert!(matches!(read_key(&mut input).unwrap(), Key::Quit));
     }
 }

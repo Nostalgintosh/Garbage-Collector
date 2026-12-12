@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-GUARD
-//!   VERSION:      y2026.5 SV v0.2.3
+//!   VERSION:      y2026.6 SV v0.2.4
 //!   PURPOSE:      CIRCUIT BREAKERS & BLAST-RADIUS LOCKS FOR TGC-MAC.
 //!
 //! DATA DIVISION — WORKING-STORAGE SECTION.

@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-RESTORE
-//!   VERSION:      y2026.5 SV v0.2.3
+//!   VERSION:      y2026.6 SV v0.2.4
 //!   PURPOSE:      UNPACK COMPACTED `.tar.gz` ARCHIVES FROM `~/.tgc_trash`
 //!                 USING FLAT `manifest.dat` AND PIN AS `P` (PROTECTED).
 //!
@@ -76,12 +76,20 @@ pub fn step_5000_restore_archive(
         RC_SEVERE
     })?;
 
-    let normalized_query = if let Some(rest) = query.strip_prefix("~/") {
-        home_dir.join(rest).to_string_lossy().into_owned()
+    let query_trimmed = query.trim_end_matches('/');
+    let mut query_candidates: Vec<String> = Vec::new();
+    if let Some(rest) = query_trimmed.strip_prefix("~/") {
+        let logical = home_dir.join(rest).to_string_lossy().to_ascii_lowercase();
+        query_candidates.push(logical);
+        if let Ok(canon_home) = fs::canonicalize(home_dir) {
+            let canon = canon_home.join(rest).to_string_lossy().to_ascii_lowercase();
+            if !query_candidates.contains(&canon) {
+                query_candidates.push(canon);
+            }
+        }
     } else {
-        query.to_string()
-    };
-    let q_lower = normalized_query.to_ascii_lowercase();
+        query_candidates.push(query_trimmed.to_ascii_lowercase());
+    }
 
     // Locate the most recent matching record in flat `manifest.dat`
     // Layout: <ARCHIVE_FILENAME>|<ORIGINAL_ABS_PATH>
@@ -96,8 +104,11 @@ pub fn step_5000_restore_archive(
         let mut parts = trimmed.splitn(2, '|');
         if let (Some(archive_name), Some(orig_path)) = (parts.next(), parts.next()) {
             let arch_lower = archive_name.to_ascii_lowercase();
-            let orig_lower = orig_path.to_ascii_lowercase();
-            if arch_lower.contains(&q_lower) || orig_lower.contains(&q_lower) {
+            let orig_lower = orig_path.trim_end_matches('/').to_ascii_lowercase();
+            let is_match = query_candidates
+                .iter()
+                .any(|q| arch_lower.contains(q.as_str()) || orig_lower.contains(q.as_str()));
+            if is_match {
                 // Keep the latest match; push any earlier match back to remaining
                 if let Some((prev_arch, prev_path)) = matched.take() {
                     remaining_lines.push(format!("{prev_arch}|{}", prev_path.display()));
@@ -453,6 +464,19 @@ mod tests {
             &audit_path,
         );
         assert_eq!(conflict, Err(RC_WARN_OR_SKIP));
+
+        // Third restore using trailing-slash `~/.../` query (tab-completion) + canonical home
+        fs::remove_dir_all(&orig).unwrap();
+        let restored_slash = step_5000_restore_archive(
+            "~/Library/Caches/com.example.oldapp/",
+            &trash_dir,
+            &ledger_path,
+            &base,
+            &audit_path,
+        )
+        .unwrap();
+        assert_eq!(restored_slash, orig);
+        assert!(orig.exists());
 
         // Empty or whitespace-only query must never wildcard-match manifest.dat
         assert_eq!(

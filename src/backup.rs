@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-BACKUP
-//!   VERSION:      y2026.5 SV v0.2.3
+//!   VERSION:      y2026.6 SV v0.2.4
 //!   PURPOSE:      ZERO-CRATE GOOGLE DRIVE BACKUP GATE BEFORE DELETION.
 //!
 //! ENVIRONMENT DIVISION.
@@ -43,9 +43,15 @@ pub fn step_4350_backup_to_gdrive(
     home_dir: &Path,
     rclone_remote: Option<&str>, // e.g., Some("gdrive:tgc_backups")
 ) -> Result<(), u8> {
-    let expected_bytes = fs::metadata(archive_path)
-        .map(|m| m.len())
-        .map_err(|_| RC_SEVERE)?;
+    let src_meta = fs::symlink_metadata(archive_path).map_err(|_| RC_SEVERE)?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_file() || src_meta.len() == 0 {
+        eprintln!(
+            "error[GC031]: refusing to back up symlinked, non-regular, or empty archive: {}",
+            archive_path.display()
+        );
+        return Err(RC_SEVERE);
+    }
+    let expected_bytes = src_meta.len();
 
     // Method 1: Native macOS Google Drive for Desktop mount
     if let Some(gdrive_dir) = find_macos_gdrive_mount(home_dir) {
@@ -281,6 +287,28 @@ mod tests {
         assert!(live.join(BACKUP_SUBDIR).join("1764718800_app.tar.gz").exists());
         assert!(!stale.join("My Drive").exists());
         assert!(!symlink_target.join("My Drive").join(BACKUP_SUBDIR).exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_empty_and_symlinked_source_archives() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("tgc_backup_src_check_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mount = base.join("Library/CloudStorage/GoogleDrive-example/My Drive");
+        fs::create_dir_all(&mount).unwrap();
+
+        let empty = base.join("1764718800_empty.tar.gz");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(step_4350_backup_to_gdrive(&empty, &base, None), Err(RC_SEVERE));
+
+        let real = base.join("1764718800_real.tar.gz");
+        fs::write(&real, b"archive-bytes").unwrap();
+        let link = base.join("1764718800_link.tar.gz");
+        symlink(&real, &link).unwrap();
+        assert_eq!(step_4350_backup_to_gdrive(&link, &base, None), Err(RC_SEVERE));
 
         let _ = fs::remove_dir_all(&base);
     }

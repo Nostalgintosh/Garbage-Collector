@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-LEDGER
-//!   VERSION:      y2026.5 SV v0.2.3
+//!   VERSION:      y2026.6 SV v0.2.4
 //!   REMARKS:      FIXED-WIDTH FLAT-FILE LEDGER (`ledger.dat`),
 //!                 IGNORE LIST (`ignore.dat`), AND 30-DAY TTL ENGINE.
 //!
@@ -182,7 +182,7 @@ impl LedgerRecord {
         let orphaned = self.orphaned_epoch.min(MAX_PIC10_EPOCH);
         let last_seen = self.last_seen_epoch.min(MAX_PIC10_EPOCH);
         let size = self.size_bytes.min(MAX_PIC15_BYTES);
-        let id_esc = escape_field(&self.identifier);
+        let id_esc = escape_identifier(&self.identifier);
         let path_esc = escape_field(&self.path.to_string_lossy());
         format!(
             "{status_ch} {orphaned:010} {last_seen:010} {size:015} {id_esc:<64} | {path_esc}"
@@ -616,11 +616,22 @@ impl Ledger {
         }
     }
 
-    /// 4000-RECONCILE-RECORDS
+    /// 4000-RECONCILE-RECORDS (test convenience wrapper with no skipped categories)
+    #[cfg(test)]
     pub fn reconcile(
         &mut self,
         now: u64,
         dangling: &[(PathBuf, String, u64)],
+    ) -> ReconcileReport {
+        self.reconcile_preserving(now, dangling, &[])
+    }
+
+    /// 4000-RECONCILE-RECORDS (preserving entries inside unreadable `skipped_categories`)
+    pub fn reconcile_preserving(
+        &mut self,
+        now: u64,
+        dangling: &[(PathBuf, String, u64)],
+        skipped_categories: &[PathBuf],
     ) -> ReconcileReport {
         let mut report = ReconcileReport::default();
         let mut seen_now: BTreeSet<PathBuf> = BTreeSet::new();
@@ -648,7 +659,10 @@ impl Ledger {
         let gone: Vec<PathBuf> = self
             .quarantined
             .keys()
-            .filter(|p| !seen_now.contains(*p))
+            .filter(|p| {
+                !seen_now.contains(*p)
+                    && !skipped_categories.iter().any(|dir| p.starts_with(dir))
+            })
             .cloned()
             .collect();
 
@@ -754,6 +768,19 @@ fn escape_field(s: &str) -> String {
     out
 }
 
+fn escape_identifier(s: &str) -> String {
+    let mut out = escape_field(s);
+    let mut trailing_spaces = 0usize;
+    while out.ends_with(' ') {
+        out.pop();
+        trailing_spaces += 1;
+    }
+    for _ in 0..trailing_spaces {
+        out.push_str("\\s");
+    }
+    out
+}
+
 fn unescape_field(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -764,6 +791,7 @@ fn unescape_field(s: &str) -> String {
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
                 Some('p') => out.push('|'),
+                Some('s') => out.push(' '),
                 Some('\\') => out.push('\\'),
                 Some(other) => {
                     out.push('\\');
@@ -1067,5 +1095,45 @@ mod tests {
         assert_eq!(fds.trash_dir, base.join(".tgc_trash"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn trailing_space_identifier_roundtrips_and_skipped_categories_preserve_ttl() {
+        // 1. Trailing spaces in protected/quarantined identifiers survive fixed-width padding
+        let rec = LedgerRecord::new_protected("App With Trailing Space  ".to_string(), 1_764_718_800);
+        let line = rec.to_fixed_line();
+        let parsed = LedgerRecord::from_fixed_line(&line, 2).unwrap();
+        assert_eq!(parsed.identifier, "App With Trailing Space  ");
+        assert_eq!(parsed, rec);
+
+        // Literal `\s` remains distinct from escaped trailing space
+        let lit = LedgerRecord::new_protected(r"App\sLiteral".to_string(), 1_764_718_800);
+        let lit_parsed = LedgerRecord::from_fixed_line(&lit.to_fixed_line(), 3).unwrap();
+        assert_eq!(lit_parsed.identifier, r"App\sLiteral");
+
+        // 2. Unreadable skipped_categories preserve existing quarantine TTLs instead of resurrecting
+        let mut ledger = Ledger::default();
+        let caches_dir = PathBuf::from("/Users/test/Library/Caches");
+        let containers_dir = PathBuf::from("/Users/test/Library/Containers");
+        let p_cache = caches_dir.join("com.old.cache");
+        let p_container = containers_dir.join("com.old.container");
+
+        ledger.reconcile(
+            1000,
+            &[
+                (p_cache.clone(), "com.old.cache".into(), 100),
+                (p_container.clone(), "com.old.container".into(), 200),
+            ],
+        );
+
+        // Simulate Containers returning PermissionDenied while Caches was readable & p_cache resurrected
+        let rep = ledger.reconcile_preserving(2000, &[], &[containers_dir]);
+        assert_eq!(rep.resurrected.len(), 1);
+        assert_eq!(rep.resurrected[0].path, p_cache);
+        assert!(
+            ledger.quarantined.contains_key(&p_container),
+            "quarantined item under unreadable category must retain its 30-day TTL"
+        );
+        assert_eq!(ledger.quarantined[&p_container].orphaned_epoch, 1000);
     }
 }
