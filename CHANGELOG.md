@@ -1,4 +1,11 @@
 # The Garbage Collector changelog
+
+## y2026.9 SV v1.0.0-rc.2
+
+- Added the Aged Caches preview to the macOS terminal menu. Reversible apply uses the CLI and a saved preview.
+- Limited the aged sweep to recognized cache folders, including Edge. The selector preserves browser profile data, Visual Studio Code settings and extensions, application bundles, and unrelated paths.
+- Applied the 365-day cutoff at filesystem timestamp precision and confined aged archival and removal to the selected file.
+
 ## y2026.8 SV v1.0.0-rc.1
 
 - Integrated all five December 9–11 bounty branches with their original Git provenance and audit reports. Addressed the overlap in restore confinement, scanning, open-handle detection, protection, ledger updates and argument handling. Protection matches descendants using platform path components, including mixed separators on Windows.

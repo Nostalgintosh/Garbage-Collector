@@ -10,6 +10,8 @@ use std::os::fd::AsRawFd;
 use std::process::{Command, Output, Stdio};
 
 use crate::{
+    cache_cleanup,
+    diag::Printer,
     jcl::{RC_OK, RC_SEVERE_ERR},
     resolve_home_dir, JobState,
 };
@@ -23,7 +25,7 @@ struct Action {
     load: fn() -> Report,
 }
 
-const ACTIONS: [Action; 3] = [
+const ACTIONS: [Action; 4] = [
     Action {
         label: "Ledger status",
         description: "Quarantined entries, grace periods, and reclaimable space.",
@@ -38,6 +40,11 @@ const ACTIONS: [Action; 3] = [
         label: "Library check (dry run)",
         description: "Scan for dangling references without updating the ledger.",
         load: library_report::load,
+    },
+    Action {
+        label: "Aged caches (dry run)",
+        description: "Preview recognized cache files at least 365 days old.",
+        load: aged_cache_report,
     },
 ];
 
@@ -101,14 +108,16 @@ pub fn run() -> io::Result<()> {
                         };
                         frame.row(&format!("{marker} {} {}", index + 1, action.label), style);
                     }
-                    if frame.width >= 66 && rows >= 13 {
+                    if frame.width >= 66 && rows >= 15 {
                         frame.rule('├', '┤');
                         frame.row(ACTIONS[selected].description, Style::Secondary);
                     }
                     if frame.width >= 50 {
-                        frame.footer(&["1-3 Open   ↑/↓ Select   Enter Open   Q Quit"]);
+                        frame.footer(&["1-4 Open   ↑/↓ Select   Enter Open   Q Quit"]);
+                    } else if rows > MIN_ROWS {
+                        frame.footer(&["1-4 Open     Enter Open", "↑/↓ Select   Q Quit"]);
                     } else {
-                        frame.footer(&["1-3 Open     Enter Open", "↑/↓ Select   Q Quit"]);
+                        frame.footer(&["1-4 Open  ↑/↓ Move  Q Quit"]);
                     }
                 }
             }
@@ -147,6 +156,34 @@ pub fn run() -> io::Result<()> {
             _ => {}
         }
     }
+}
+
+fn aged_cache_report() -> Report {
+    let mut state = match load_job_state() {
+        Ok(state) => state,
+        Err(report) => return report,
+    };
+    let printer = Printer::capture_diagnostics();
+    let preview = match cache_cleanup::preview(&mut state, &printer) {
+        Ok(preview) => preview,
+        Err(rc) => {
+            return Report::from_rc(
+                rc,
+                ReportBody::with_diagnostics(&printer.captured_diagnostics()),
+            );
+        }
+    };
+    preview.report_issues(&printer);
+    let mut body = ReportBody::default();
+    let _ = write!(
+        body,
+        "Save a plan to review before applying from the shell.\n\
+         tgc sweep --aged-caches --plan <file>\n\
+         tgc sweep --aged-caches --plan <file> --execute\n\n{}",
+        preview.listing()
+    );
+    let _ = write!(body, "{}", printer.captured_diagnostics());
+    Report::from_rc(RC_OK, body)
 }
 
 struct Report {
@@ -344,7 +381,7 @@ fn read_key(input: &mut impl BufRead) -> io::Result<Key> {
     Ok(match byte {
         b'q' | b'Q' | 3 | 4 => Key::Quit,
         b'\r' | b'\n' => Key::Open,
-        b'1'..=b'3' => Key::Choose(usize::from(byte - b'1')),
+        b'1'..=b'4' => Key::Choose(usize::from(byte - b'1')),
         b'b' | b'B' => Key::Back,
         b'k' => Key::Up,
         b'j' => Key::Down,

@@ -148,35 +148,39 @@ fn stdout(output: &Output) -> &str {
 fn aged_preview_and_apply_preserve_new_protected_open_and_changed_files() {
     let fixture = Fixture::new();
     let old = fixture.put(
-        "Library/Caches/com.example.cache/nested/eligible.bin",
+        "Library/Caches/com.example.cache/thumbnails/nested/eligible.bin",
         b"old bytes",
         true,
     );
-    let open = fixture.put("Library/Caches/com.example.cache/open.bin", b"in use", true);
+    let open = fixture.put(
+        "Library/Caches/com.example.cache/thumbnails/open.bin",
+        b"in use",
+        true,
+    );
     let _handle = File::open(&open).unwrap();
     let new = fixture.put(
-        "Library/Caches/com.example.cache/nested/new.bin",
+        "Library/Caches/com.example.cache/thumbnails/nested/new.bin",
         b"new bytes",
         false,
     );
     let edited = fixture.put(
-        "Library/Caches/com.example.cache/edited.bin",
+        "Library/Caches/com.example.cache/thumbnails/edited.bin",
         b"old before edit",
         true,
     );
     let protected = fixture.put(
-        "Library/Caches/com.example.cache/keep/pinned.bin",
+        "Library/Caches/com.example.cache/thumbnails/keep/pinned.bin",
         b"pinned",
         true,
     );
     let late_pin = fixture.put(
-        "Library/Caches/com.example.cache/late-pin.bin",
+        "Library/Caches/com.example.cache/thumbnails/late-pin.bin",
         b"pin after preview",
         true,
     );
     let apple = fixture.put("Library/Caches/com.apple.fixture/old.bin", b"system", true);
     let denied = fixture.put(
-        "Library/Caches/com.example.cache/no-access.bin",
+        "Library/Caches/com.example.cache/thumbnails/no-access.bin",
         b"private",
         true,
     );
@@ -190,10 +194,16 @@ fn aged_preview_and_apply_preserve_new_protected_open_and_changed_files() {
         &other,
         fixture
             .home()
-            .join("Library/Caches/com.example.cache/linked.bin"),
+            .join("Library/Caches/com.example.cache/thumbnails/linked.bin"),
     )
     .unwrap();
-    fixture.run(&["protect", "~/Library/Caches/com.example.cache/keep/"], 0);
+    fixture.run(
+        &[
+            "protect",
+            "~/Library/Caches/com.example.cache/thumbnails/keep/",
+        ],
+        0,
+    );
     let plan = fixture.plan("review.plan");
     let plan = plan.to_str().unwrap();
     let preview = fixture.run(&["sweep", "--aged-caches", "--plan", plan], 0);
@@ -208,12 +218,15 @@ fn aged_preview_and_apply_preserve_new_protected_open_and_changed_files() {
     }
     assert!(!fixture.trash().exists());
     let arrived = fixture.put(
-        "Library/Caches/com.example.cache/arrived.bin",
+        "Library/Caches/com.example.cache/thumbnails/arrived.bin",
         b"added after preview",
         true,
     );
     fixture.run(
-        &["protect", "~/Library/Caches/com.example.cache/late-pin.bin"],
+        &[
+            "protect",
+            "~/Library/Caches/com.example.cache/thumbnails/late-pin.bin",
+        ],
         0,
     );
     fs::write(&edited, b"changed").unwrap();
@@ -244,10 +257,110 @@ fn aged_preview_and_apply_preserve_new_protected_open_and_changed_files() {
 }
 
 #[test]
+fn aged_cache_scope_preserves_browser_and_editor_data_and_application_bundles() {
+    let fixture = Fixture::new();
+    let eligible = [
+        (
+            "Library/Caches/Microsoft Edge/Default/Cache/Cache_Data/old-edge.bin",
+            b"edge".as_slice(),
+        ),
+        (
+            "Library/Caches/Microsoft Edge/Profile 2/Code Cache/old-code.bin",
+            b"code",
+        ),
+        (
+            "Library/Caches/com.microsoft.edgemac/WebKit/NetworkCache/old-network.bin",
+            b"network",
+        ),
+        (
+            "Library/Caches/com.microsoft.VSCode/fsCachedData/old-editor.bin",
+            b"editor",
+        ),
+        (
+            "Library/Caches/Google/Chrome/Default/Cache/old-chrome.bin",
+            b"chrome",
+        ),
+    ];
+    let old: Vec<_> = eligible
+        .iter()
+        .map(|(path, bytes)| fixture.put(path, bytes, true))
+        .collect();
+    let protected = [
+        (
+            "Library/Caches/Microsoft Edge/Default/Cache/Cache_Data/recent.bin",
+            false,
+        ),
+        (
+            "Library/Caches/Microsoft Edge/Default/Cache/Updater.APP/Contents/old-updater",
+            true,
+        ),
+        (
+            "Library/Caches/Microsoft Edge/Profile 2/Storage/ext/data.bin",
+            true,
+        ),
+        ("Library/Caches/Microsoft Edge/Default/History", true),
+        (
+            "Library/Caches/com.microsoft.edgemac/WebKit/CacheStorage/offline-site.bin",
+            true,
+        ),
+        (
+            "Library/Application Support/Microsoft Edge/Default/Bookmarks",
+            true,
+        ),
+        ("Library/Application Support/Code/User/settings.json", true),
+        (".vscode/extensions/example/extension.js", true),
+        ("Library/Caches/unrelated/old-unrelated.bin", true),
+        (
+            "Applications/Microsoft Edge.app/Contents/old-executable",
+            true,
+        ),
+    ];
+    let kept: Vec<_> = protected
+        .iter()
+        .map(|(path, old)| fixture.put(path, b"keep", *old))
+        .collect();
+    let linked = fixture
+        .home()
+        .join("Library/Caches/Microsoft Edge/Default/GPUCache");
+    symlink(kept[2].parent().unwrap(), &linked).unwrap();
+
+    let plan = fixture.plan("reviewed.plan");
+    let plan = plan.to_str().unwrap();
+    let preview = fixture.run(&["sweep", "--aged-caches", "--plan", plan], 0);
+    assert!(stdout(&preview).contains("5 eligible cache file(s)"));
+    let saved = fs::read_to_string(plan).unwrap();
+    for path in &old {
+        assert!(saved.contains(path.file_name().unwrap().to_str().unwrap()));
+        assert!(path.is_file());
+    }
+    for path in &kept {
+        assert!(!saved.contains(path.file_name().unwrap().to_str().unwrap()));
+    }
+    assert!(!fixture.trash().exists());
+    fixture.run(
+        &[
+            "sweep",
+            "--aged-caches",
+            "--plan",
+            plan,
+            "--execute",
+            "--no-backup",
+        ],
+        0,
+    );
+    assert_eq!(fixture.archives(&fixture.trash()).len(), old.len());
+    assert!(old.iter().all(|path| !path.exists()));
+    for path in &kept {
+        assert_eq!(fs::read(path).unwrap(), b"keep", "{path:?}");
+    }
+    assert!(fs::symlink_metadata(linked).unwrap().is_symlink());
+}
+
+#[test]
 fn restore_refuses_ambiguity_conflict_and_failed_protection_without_losing_archives() {
     let fixture = Fixture::new();
-    let first = fixture.put("Library/Caches/one/shared.bin", b"first", true);
-    let second = fixture.put("Library/Caches/two/shared.bin", b"second", true);
+    let first = fixture.put("Library/Caches/one/thumbnails/shared.bin", b"first", true);
+    let second = fixture.put("Library/Caches/two/thumbnails/shared.bin", b"second", true);
     let plan = fixture.plan("pair.plan");
     let plan = plan.to_str().unwrap();
     fixture.run(&["sweep", "--aged-caches", "--plan", plan], 0);
@@ -293,7 +406,7 @@ fn drive_gate_verifies_archive_and_metadata_and_restores_without_local_state() {
     let fixture = Fixture::new();
     let remote = fixture.transport();
     let original = fixture.put(
-        "Library/Caches/example/nested/old.bin",
+        "Library/Caches/example/thumbnails/nested/old.bin",
         b"recover from fixture transport",
         true,
     );
@@ -380,7 +493,7 @@ fn drive_gate_verifies_archive_and_metadata_and_restores_without_local_state() {
 #[test]
 fn incomplete_plan_and_corrupt_ignore_fail_closed_even_with_force() {
     let fixture = Fixture::new();
-    let original = fixture.put("Library/Caches/fixture/old.bin", b"keep", true);
+    let original = fixture.put("Library/Caches/fixture/thumbnails/old.bin", b"keep", true);
     fixture.run(
         &[
             "sweep",
@@ -417,7 +530,11 @@ fn incomplete_plan_and_corrupt_ignore_fail_closed_even_with_force() {
 fn file_changed_during_verified_backup_is_retained() {
     let fixture = Fixture::new();
     let remote = fixture.transport();
-    let original = fixture.put("Library/Caches/fixture/old.bin", b"reviewed bytes", true);
+    let original = fixture.put(
+        "Library/Caches/fixture/thumbnails/old.bin",
+        b"reviewed bytes",
+        true,
+    );
     let plan = fixture.plan("review.plan");
     let plan = plan.to_str().unwrap();
     fixture.run(&["sweep", "--aged-caches", "--plan", plan], 0);

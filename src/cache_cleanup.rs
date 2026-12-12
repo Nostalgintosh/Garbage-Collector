@@ -1,26 +1,103 @@
 //! Opt-in, per-file cleanup. Saved previews are the only input to aged-cache apply.
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, Metadata};
+use std::fmt::Write as _;
+use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use crate::diag::{format_bytes, Printer};
 use crate::guard;
 use crate::jcl::{RC_OK, RC_PARTIAL_ERR, RC_SEVERE_ERR};
 use crate::ledger::Ledger;
-use crate::recovery::{private_new_file, regular_file};
+use crate::recovery::{canonical_dir_handle, private_new_file, regular_file};
 use crate::scanner::is_safelisted;
-use crate::sweeper::{archive_and_drop, has_open_handles, log_audit, SweepOptions};
+use crate::sweeper::{archive_and_drop, has_open_handles, log_audit, ArchiveSource, SweepOptions};
 use crate::JobState;
 
-const AGE_SECS: u64 = 365 * 24 * 60 * 60;
+const RETENTION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const PLAN_HEADER: &str = "TGC-AGED-CACHE-PLAN V1";
 const MAX_PLAN_BYTES: u64 = 64 * 1024 * 1024;
 
 struct Candidate {
     snapshot: String,
     size: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Protected,
+    Directory,
+    Payload,
+}
+
+fn folder_scope(parts: &[&str], folders: &[&[&str]]) -> Scope {
+    if folders.iter().any(|folder| folder.starts_with(parts)) {
+        Scope::Directory
+    } else if folders.iter().any(|folder| parts.starts_with(folder)) {
+        Scope::Payload
+    } else {
+        Scope::Protected
+    }
+}
+
+fn chromium_scope(parts: &[&str]) -> Scope {
+    let parts = match parts {
+        ["Default", rest @ ..] => rest,
+        [profile, rest @ ..]
+            if profile.strip_prefix("Profile ").is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            }) =>
+        {
+            rest
+        }
+        _ => parts,
+    };
+    folder_scope(parts, &[&["Cache"], &["Code Cache"], &["GPUCache"]])
+}
+
+fn cache_scope(relative: &Path) -> Scope {
+    let Some(parts) = relative
+        .components()
+        .map(|part| match part {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Scope::Protected;
+    };
+    if parts.iter().any(|name| {
+        is_safelisted(name)
+            || Path::new(name).extension().is_some_and(|ext| {
+                ["app", "appex", "bundle", "framework", "plugin", "xpc"]
+                    .iter()
+                    .any(|package| ext.eq_ignore_ascii_case(package))
+            })
+    }) {
+        return Scope::Protected;
+    }
+
+    match parts.as_slice() {
+        ["Microsoft Edge" | "Chromium", rest @ ..]
+        | ["Google", "Chrome", rest @ ..]
+        | ["BraveSoftware", "Brave-Browser", rest @ ..] => chromium_scope(rest),
+        ["com.microsoft.edgemac", rest @ ..] => {
+            folder_scope(rest, &[&["fsCachedData"], &["WebKit", "NetworkCache"]])
+        }
+        [app, rest @ ..] if app.eq_ignore_ascii_case("com.microsoft.VSCode") => {
+            folder_scope(rest, &[&["fsCachedData"]])
+        }
+        [] | ["Google"] | ["BraveSoftware"] => Scope::Directory,
+        ["Google" | "BraveSoftware", ..] => Scope::Protected,
+        [_, rest @ ..] => folder_scope(rest, &[&["thumbnails"]]),
+    }
+}
+
+fn meets_age(now: SystemTime, modified: SystemTime) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|age| age >= RETENTION)
 }
 
 struct CacheRoot {
@@ -54,7 +131,15 @@ impl CacheRoot {
 
     // Recheck all ancestors, protection rules, permissions, filesystem and file age independently
     // of what a saved plan says. The fingerprint binds it to this file and its directory chain.
-    fn candidate(&self, relative: &Path, ledger: &Ledger, now: u64) -> io::Result<Candidate> {
+    fn candidate(
+        &self,
+        relative: &Path,
+        ledger: &Ledger,
+        now: SystemTime,
+    ) -> io::Result<Candidate> {
+        if cache_scope(relative) != Scope::Payload {
+            return Err(io::Error::other("outside the recognized cache folders"));
+        }
         let mut path = self.path.clone();
         let mut identities = Vec::new();
         for dir in [self.home.join("Library"), self.path.clone()] {
@@ -73,10 +158,8 @@ impl CacheRoot {
                 .filter(|name| !name.chars().any(char::is_control))
                 .ok_or_else(|| io::Error::other("path cannot be displayed losslessly"))?;
             path.push(name);
-            if is_safelisted(name) || ledger.is_protected(&path, name, &self.home) {
-                return Err(io::Error::other(
-                    "protected by the safelist, ledger or ignore file",
-                ));
+            if ledger.is_protected(&path, name, &self.home) {
+                return Err(io::Error::other("protected by the ledger or ignore file"));
             }
             if parts.peek().is_none() {
                 let parent = path
@@ -88,7 +171,14 @@ impl CacheRoot {
                         "parent directory is not writable and searchable",
                     ));
                 }
-                let meta = regular_file(&path)?.metadata()?;
+                // Reject redirects in every component. Nonblocking avoids a swapped-in FIFO.
+                const O_NOFOLLOW_ANY: i32 = 0x20000000;
+                const O_NONBLOCK: i32 = 0x4;
+                let meta = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_NOFOLLOW_ANY | O_NONBLOCK)
+                    .open(&path)?
+                    .metadata()?;
                 if !meta.is_file()
                     || meta.dev() != self.device
                     || meta.uid() != self.user
@@ -104,11 +194,7 @@ impl CacheRoot {
                         "path no longer resolves inside the reviewed cache tree",
                     ));
                 }
-                if meta.mtime() <= 0
-                    || now.checked_sub(meta.mtime() as u64).is_none_or(|age| {
-                        age < AGE_SECS || age == AGE_SECS && meta.mtime_nsec() > 0
-                    })
-                {
+                if !meets_age(now, meta.modified()?) {
                     return Err(io::Error::other(
                         "file was modified within the last 365 days",
                     ));
@@ -138,7 +224,7 @@ impl CacheRoot {
 }
 
 fn check_dir(path: &Path, device: u64, user: u32) -> io::Result<Metadata> {
-    let meta = fs::symlink_metadata(path)?;
+    let meta = canonical_dir_handle(path)?.metadata()?;
     if !meta.is_dir() || meta.dev() != device || meta.uid() != user || meta.mode() & 0o100 == 0 {
         return Err(io::Error::other(
             "cache directory is linked, crosses a filesystem boundary, or is inaccessible",
@@ -150,7 +236,7 @@ fn check_dir(path: &Path, device: u64, user: u32) -> io::Result<Metadata> {
 fn scan(
     root: &CacheRoot,
     ledger: &Ledger,
-    now: u64,
+    now: SystemTime,
 ) -> (BTreeMap<PathBuf, Candidate>, Vec<(PathBuf, String)>) {
     let mut selected = BTreeMap::new();
     let mut issues = Vec::new();
@@ -195,7 +281,13 @@ fn scan(
                     continue;
                 }
             };
-            if typ.is_dir() && !is_safelisted(name) && !ledger.is_protected(&path, name, &root.home)
+            let relative = path
+                .strip_prefix(&root.path)
+                .expect("directory entry under the cache root");
+            let scope = cache_scope(relative);
+            if typ.is_dir()
+                && scope != Scope::Protected
+                && !ledger.is_protected(&path, name, &root.home)
             {
                 if check_dir(&path, root.device, root.user).is_ok() {
                     pending.push(path);
@@ -205,10 +297,7 @@ fn scan(
                         "cache directory crosses a filesystem boundary or is inaccessible".into(),
                     ));
                 }
-            } else if typ.is_file() {
-                let relative = path
-                    .strip_prefix(&root.path)
-                    .expect("directory entry under the cache root");
+            } else if typ.is_file() && scope == Scope::Payload {
                 if let Ok(candidate) = root.candidate(relative, ledger, now) {
                     if has_open_handles(&path) {
                         issues.push((
@@ -285,58 +374,83 @@ fn save_plan(plan: &Path, candidates: &BTreeMap<PathBuf, Candidate>) -> io::Resu
     Ok(())
 }
 
+#[derive(Default)]
+pub struct Preview {
+    items: BTreeMap<PathBuf, Candidate>,
+    issues: Vec<(PathBuf, String)>,
+}
+
+impl Preview {
+    fn bytes(&self) -> u64 {
+        self.items
+            .values()
+            .fold(0u64, |total, item| total.saturating_add(item.size))
+    }
+
+    pub fn listing(&self) -> String {
+        let mut output = String::new();
+        for (path, item) in &self.items {
+            let _ = writeln!(
+                output,
+                "Would archive ~/Library/Caches/{} ({}) — last modified at least 365 days ago.",
+                path.display(),
+                format_bytes(item.size)
+            );
+        }
+        let _ = writeln!(
+            output,
+            "{} eligible cache file(s), {} logical bytes.",
+            self.items.len(),
+            self.bytes()
+        );
+        output
+    }
+
+    pub fn report_issues(&self, printer: &Printer) {
+        for (path, why) in &self.issues {
+            printer.emit_error_text(&format!("Skipped {path:?}: {why}"));
+        }
+    }
+}
+
+pub fn preview(state: &mut JobState, printer: &Printer) -> Result<Preview, u8> {
+    if crate::step_0000_load_ledger(state, printer) != RC_OK {
+        return Err(RC_SEVERE_ERR);
+    }
+    match CacheRoot::open(&state.home) {
+        Ok(root) => {
+            let (items, issues) = scan(&root, &state.ledger, SystemTime::now());
+            Ok(Preview { items, issues })
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Preview::default()),
+        Err(error) => {
+            printer.emit_error_text(&format!(
+                "Could not open the macOS cache directory: {error}"
+            ));
+            Err(RC_SEVERE_ERR)
+        }
+    }
+}
+
 pub fn run(
     state: &mut JobState,
     opts: &SweepOptions,
     plan: Option<&Path>,
     printer: &Printer,
 ) -> u8 {
-    if crate::step_0000_load_ledger(state, printer) != RC_OK {
-        return RC_SEVERE_ERR;
-    }
-    let root = match CacheRoot::open(&state.home) {
-        Ok(root) => root,
-        Err(error) if error.kind() == io::ErrorKind::NotFound && !opts.execute => {
-            println!("No ~/Library/Caches directory found.");
-            if let Some(plan) = plan {
-                if let Err(err) = save_plan(plan, &BTreeMap::new()) {
-                    eprintln!("Could not save the cache plan: {err}");
-                    return RC_SEVERE_ERR;
-                }
-            }
-            return RC_OK;
-        }
-        Err(error) => {
-            eprintln!("Could not open the macOS cache directory: {error}");
-            return RC_SEVERE_ERR;
-        }
-    };
-
     if !opts.execute {
-        let (items, issues) = scan(&root, &state.ledger, state.now);
-        let bytes = items
-            .values()
-            .fold(0u64, |total, item| total.saturating_add(item.size));
-        for (path, item) in &items {
-            println!(
-                "Would archive ~/Library/Caches/{} ({}) — last modified at least 365 days ago.",
-                path.display(),
-                format_bytes(item.size)
-            );
-        }
-        for (path, why) in issues {
-            eprintln!("Skipped {path:?}: {why}");
-        }
-        println!(
-            "{} eligible cache file(s), {} logical bytes.",
-            items.len(),
-            bytes
-        );
-        if let Err(rc) = guard::check_sweep_totals(items.len(), bytes, opts.force) {
+        let preview = match preview(state, printer) {
+            Ok(preview) => preview,
+            Err(rc) => return rc,
+        };
+        print!("{}", preview.listing());
+        preview.report_issues(printer);
+        if let Err(rc) = guard::check_sweep_totals(preview.items.len(), preview.bytes(), opts.force)
+        {
             return rc;
         }
         if let Some(plan) = plan {
-            if let Err(err) = save_plan(plan, &items) {
+            if let Err(err) = save_plan(plan, &preview.items) {
                 eprintln!("Could not save the cache plan: {err}");
                 return RC_SEVERE_ERR;
             }
@@ -345,6 +459,17 @@ pub fn run(
         return RC_OK;
     }
 
+    if crate::step_0000_load_ledger(state, printer) != RC_OK {
+        return RC_SEVERE_ERR;
+    }
+    let root = match CacheRoot::open(&state.home) {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("Could not open the macOS cache directory: {error}");
+            return RC_SEVERE_ERR;
+        }
+    };
+    let cutoff_time = SystemTime::now();
     let Some(plan) = plan else {
         return RC_SEVERE_ERR;
     };
@@ -360,7 +485,7 @@ pub fn run(
     let mut rc = RC_OK;
     for (relative, reviewed) in &items {
         let path = root.path.join(relative);
-        match root.candidate(relative, &state.ledger, state.now) {
+        match root.candidate(relative, &state.ledger, cutoff_time) {
             Ok(candidate) if candidate.snapshot == *reviewed && !has_open_handles(&path) => {
                 bytes = bytes.saturating_add(candidate.size);
                 ready.insert(relative);
@@ -380,7 +505,7 @@ pub fn run(
         let path = root.path.join(relative);
         let reviewed = &items[relative];
         let result = archive_and_drop(
-            &path,
+            ArchiveSource::File(&path),
             &state.fds.trash_dir,
             &root.home,
             state.now,
@@ -388,7 +513,10 @@ pub fn run(
             opts.rclone_remote.as_deref(),
             || {
                 if has_open_handles(&path)
-                    || root.candidate(relative, &state.ledger, state.now)?.snapshot != *reviewed
+                    || root
+                        .candidate(relative, &state.ledger, cutoff_time)?
+                        .snapshot
+                        != *reviewed
                 {
                     return Err(io::Error::other(
                         "file changed or opened during archival; preview again",
@@ -415,4 +543,20 @@ pub fn run(
         }
     }
     rc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn age_cutoff_has_nanosecond_precision() {
+        let cutoff = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let now = cutoff + RETENTION;
+        let step = Duration::from_nanos(1);
+        assert!(meets_age(now, cutoff - step));
+        assert!(meets_age(now, cutoff));
+        assert!(!meets_age(now, cutoff + step));
+        assert!(!meets_age(now, now + step));
+    }
 }

@@ -1,12 +1,12 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-CLI
-//!   VERSION:      y2026.8 SV v1.0.0-rc.1
+//!   VERSION:      y2026.9 SV v1.0.0-rc.2
 //!   REMARKS:      ZERO-DEPENDENCY `std::env::args` PARM PARSER.
 //!
 //! DATA DIVISION.
 //!   WORKING-STORAGE SECTION.
-//!     01 WS-VERSION   PIC X(17) VALUE "y2026.8 SV v1.0.0-rc.1".
+//!     01 WS-VERSION   PIC X(22) VALUE "y2026.9 SV v1.0.0-rc.2".
 //!     01 WS-COMMAND   (CHECK | STATUS | SWEEP | PROTECT | RESTORE | PURGE | HELP | VERSION).
 //!
 //! PROCEDURE DIVISION.
@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-pub const VERSION: &str = "y2026.8 SV v1.0.0-rc.1";
+pub const VERSION: &str = "y2026.9 SV v1.0.0-rc.2";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cli {
@@ -509,7 +509,7 @@ MACOS SUBCOMMANDS:
     version    Print version information
 
 SWEEP / PURGE OPTIONS:
-    --aged-caches             Select regular files in ~/Library/Caches last modified at least 365 days ago
+    --aged-caches             Select recognized macOS cache files last modified at least 365 days ago
     --plan <FILE>             Save the preview to a new file; use that file when applying
     --execute                 Apply sweep or purge; aged-cache apply requires a reviewed plan
     --force                   sweep: lift the 15-item / 2 GiB cap (age limits always enforced)

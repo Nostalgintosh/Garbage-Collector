@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-MAC
-//!   VERSION:      y2026.8 SV v1.0.0-rc.1
+//!   VERSION:      y2026.9 SV v1.0.0-rc.2
 //!   DATE-WRITTEN: 2026-12-02
 //!   REMARKS:      THE GARBAGE COLLECTOR (TGC) — MACOS EDITION.
 //!                 TREATS ~/Library METADATA LIKE RUST OWNERSHIP WITH A

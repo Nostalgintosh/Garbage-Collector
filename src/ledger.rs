@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-LEDGER
-//!   VERSION:      y2026.8 SV v1.0.0-rc.1
+//!   VERSION:      y2026.9 SV v1.0.0-rc.2
 //!   REMARKS:      FIXED-WIDTH FLAT-FILE LEDGER (`ledger.dat`),
 //!                 IGNORE LIST (`ignore.dat`), AND 30-DAY TTL ENGINE.
 //!

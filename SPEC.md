@@ -1,6 +1,6 @@
 # Technical Specification: The Garbage Collector (`tgc`) — macOS Edition
 
-**Version:** `y2026.8 SV v1.0.0-rc.1`
+**Version:** `y2026.9 SV v1.0.0-rc.2`
 
 The macOS backend implements the cleanup workflow described below. Linux and Windows builds expose `cache-preview` for explicit user-cache measurements. The preview does not infer ownership, write a ledger, or delete files.
 
@@ -51,7 +51,7 @@ tgc/
 | `tgc check [--execute \| --dry-run] [--verbose]` | Submits `TGCCHECK`: indexes active owners (depth 3), scans `~/Library/`, reconciles `ledger.dat` (written only with `--execute`; never deletes targets), and emits `rustc`-style diagnostics + `SYSPRINT`. |
 | `tgc status [--verbose]` | Submits `TGCSTAT`: displays `[P]` protected entries, `[Q]` quarantined entries with remaining 30-day TTL (e.g. `29d 14h`), and reclaimable space. |
 | `tgc sweep [--execute] [--force]` | Previews or archives ownerless cache entries after their 30-day quarantine. Other Library categories remain in reports. The default cap is 15 items or 2 GiB. |
-| `tgc sweep --aged-caches [--plan FILE] [--execute]` | Previews individual cache files last modified at least 365 days ago. With `--plan`, preview writes the exact paths and file identities to a new file. Apply requires that plan and rechecks age, protection, paths and open files. |
+| `tgc sweep --aged-caches [--plan FILE] [--execute]` | Previews individual files in recognized macOS cache folders last modified at least 365 days ago. The interactive Aged Caches report uses the same selector. With `--plan`, preview writes the exact paths and file identities to a new file. Apply requires that plan and rechecks cache scope, age, protection, paths and open files. |
 | `tgc restore --list` or `tgc restore <archive-id-or-unique-query>` | Lists local archives or restores one explicitly identified archive. Legacy manifest queries work when unique. Existing destinations are protected. |
 | `tgc restore --backup-dir DIR <archive-id>` | Verifies and restores a downloaded archive and its recovery record without access to the local manifest, trash or ledger. |
 | `tgc purge [--execute] [--force] [--verbose]` | Submits `TGCPURGE`: permanently deletes `~/.tgc_trash/` batches older than 7 days (`604_800` s). Defaults to `--dry-run`. |
@@ -76,7 +76,7 @@ tgc/
 
 ### Program Structure (COBOL Divisions)
 `src/main.rs` and core modules follow explicit COBOL division headers and numbered procedural paragraphs:
-* **IDENTIFICATION DIVISION:** Module-level doc header (`//! PROGRAM-ID: TGC-MAC`, `//! VERSION: y2026.8 SV v1.0.0-rc.1`).
+* **IDENTIFICATION DIVISION:** Module-level doc header (`//! PROGRAM-ID: TGC-MAC`, `//! VERSION: y2026.9 SV v1.0.0-rc.2`).
 * **ENVIRONMENT DIVISION:** `FileDescriptors` mapping `LEDGER-FILE` (`ledger.dat`), `AUDIT-FILE` (`audit.log`), `IGNORE-FILE` (`ignore.dat`), and `TRASH-DIR` (`~/.tgc_trash`).
 * **DATA DIVISION (`WORKING-STORAGE`):** Fixed-width `LedgerRecord` with `PIC` clauses (`status: u8 // PIC X(01)`, `orphaned_epoch: u64 // PIC 9(10)`, `last_seen_epoch: u64 // PIC 9(10)`, `size_bytes: u64 // PIC 9(15)`, `identifier: String // PIC X(64)`, `path: PathBuf // PIC X(256)`).
 * **PROCEDURE DIVISION:** Sequential numbered paragraphs orchestrated via `src/jcl.rs` (`Job`, `Dd`, `Disp`, `Step`, `Cond`):

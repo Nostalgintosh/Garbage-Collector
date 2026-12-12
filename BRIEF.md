@@ -10,7 +10,7 @@
 > TGC is available under your choice of MIT or Apache 2.0. Both permit private and commercial use and closed-source distribution, subject to the terms of the chosen license.
 
 # BRIEF — Baseline Rights, Intent, & Explanation File
-**Candidate version** `y2026.8 SV v1.0.0-rc.1`<br>
+**Candidate version** `y2026.9 SV v1.0.0-rc.2`<br>
 **Project:** The Garbage Collector (tgc)  
 **Copyright:** Copyright (c) 2026 Nostalgintosh  
 **Available License Tracks:** `MIT` | `Apache-2.0`  
@@ -145,3 +145,8 @@ The release version update introduces no new dependencies, tools, or third-party
 #### README terminal image
 
 - The project-authored PNG renders the exact preview output from the `7f6f98d` release binary using synthetic data in a disposable home. The README retains the text transcript. The image was rendered with macOS AppKit and its system fonts. The commit includes only the generated PNG and documentation changes. The existing MIT or Apache-2.0 terms apply. [Terminal image](docs/images/aged-cache-preview.png)
+
+### y2026.9 SV v1.0.0-rc.2
+
+- Reviewed the macOS cache allowlist, per-file age eligibility, terminal preview, and guarded file archival against candidate commit `d8a85b9`. The implementation and disposable fixtures use project-authored Rust, the standard library, and existing macOS interfaces. The update adds zero external crates, bundled tools, or imported assets. Chromium's documentation informed the macOS cache layout. [Chromium user data directory](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/user_data_dir.md)
+- Reviewed the Cargo license expression, root notice, and governing MIT and Apache 2.0 texts. The project remains available under either license.

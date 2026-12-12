@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SWEEPER
-//!   VERSION:      y2026.8 SV v1.0.0-rc.1
+//!   VERSION:      y2026.9 SV v1.0.0-rc.2
 //!   REMARKS:      ARCHIVE-BEFORE-PURGE (`.tar.gz` COMPACTION VIA NATIVE
 //!                 `/usr/bin/tar`), GOOGLE DRIVE BACKUP GATE (`step_4350`),
 //!                 FLAT `~/.tgc_trash/manifest.dat`, TWO-TIER 7-DAY PURGE,
@@ -176,12 +176,26 @@ pub fn step_4300_compact_and_drop(
     remote: Option<&str>,
 ) -> Result<(String, u64), u8> {
     let locked = guard::step_4200_canonical_path_lock(target, home)?;
-    archive_and_drop(&locked, trash, home, now, require_backup, remote, || Ok(()))
+    archive_and_drop(
+        ArchiveSource::Tree(&locked),
+        trash,
+        home,
+        now,
+        require_backup,
+        remote,
+        || Ok(()),
+    )
+}
+
+pub enum ArchiveSource<'a> {
+    Tree(&'a Path),
+    #[cfg(target_os = "macos")]
+    File(&'a Path),
 }
 
 /// Archive and verify recovery before granting the caller permission to remove its source.
 pub fn archive_and_drop(
-    target: &Path,
+    source: ArchiveSource<'_>,
     trash_dir: &Path,
     home: &Path,
     timestamp: u64,
@@ -189,6 +203,11 @@ pub fn archive_and_drop(
     rclone_remote: Option<&str>,
     recheck_source: impl Fn() -> io::Result<()>,
 ) -> Result<(String, u64), u8> {
+    let (target, file_only) = match source {
+        ArchiveSource::Tree(path) => (path, false),
+        #[cfg(target_os = "macos")]
+        ArchiveSource::File(path) => (path, true),
+    };
     let result = (|| -> io::Result<_> {
         let canonical_home = fs::canonicalize(home)?;
         let relative = target
@@ -251,14 +270,22 @@ pub fn archive_and_drop(
         let partial = trash_dir.join(format!(".{archive_name}.partial"));
         let output = private_new_file(&partial)?;
         let packed = (|| {
-            let status = Command::new("/usr/bin/tar")
-                .args(["--one-file-system", "-czf", "-", "-C"])
-                .arg(
-                    target
-                        .parent()
-                        .ok_or_else(|| io::Error::other("missing source parent"))?,
-                )
-                .arg("--")
+            let parent = target
+                .parent()
+                .ok_or_else(|| io::Error::other("missing source parent"))?;
+            let mut tar = Command::new("/usr/bin/tar");
+            tar.arg("--one-file-system");
+            if file_only {
+                tar.arg("--no-recursion");
+            }
+            if file_only {
+                #[cfg(target_os = "macos")]
+                set_tar_parent(&mut tar, parent)?;
+            } else {
+                tar.arg("-C").arg(parent);
+            }
+            let status = tar
+                .args(["-czf", "-", "--"])
                 .arg(name)
                 .stdout(output.try_clone()?)
                 .status()?;
@@ -325,7 +352,7 @@ pub fn archive_and_drop(
             return Err(io::Error::other("source parent changed before removal"));
         }
         let meta = fs::symlink_metadata(target)?;
-        if meta.is_dir() {
+        if meta.is_dir() && !file_only {
             fs::remove_dir_all(target)
         } else if meta.is_file() {
             remove_file_at(&parent_handle, target)
@@ -343,6 +370,27 @@ pub fn archive_and_drop(
         crate::jcl::RC_PARTIAL_ERR
     })?;
     Ok((archive_name, bytes))
+}
+
+#[cfg(target_os = "macos")]
+fn set_tar_parent(tar: &mut Command, parent: &Path) -> io::Result<()> {
+    use std::ffi::c_int;
+    use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    extern "C" {
+        fn fchdir(fd: c_int) -> c_int;
+    }
+
+    let dir = crate::recovery::canonical_dir_handle(parent)?;
+    // The child changes to the already-open directory before exec, without resolving its path again.
+    unsafe {
+        tar.pre_exec(move || {
+            if fchdir(dir.as_raw_fd()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
 }
 
 fn remove_file_at(parent: &fs::File, target: &Path) -> io::Result<()> {
@@ -558,7 +606,7 @@ pub fn sweep(
 
         // STEP 4300 + 4350: COMPACT TO .tar.gz, BACKUP TO GDRIVE, APPEND manifest.dat, AND DROP
         match archive_and_drop(
-            &locked_path,
+            ArchiveSource::Tree(&locked_path),
             trash_dir,
             home,
             now,

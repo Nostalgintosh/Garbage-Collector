@@ -1,6 +1,6 @@
 # The Garbage Collector (`tgc`)
 
-**Local release candidate `y2026.8 SV v1.0.0-rc.1`**
+**Local release candidate `y2026.9 SV v1.0.0-rc.2`**
 
 TGC shows what space an application cache uses and which macOS cache files are eligible for reversible cleanup. The terminal image shows the release binary's output from a disposable home containing one old file and one newer file.
 
@@ -27,11 +27,16 @@ cargo build --release --locked
 | Linux | `$XDG_CACHE_HOME/<app>` or `~/.cache/<app>` | Read-only cache measurement |
 | Windows | `%LOCALAPPDATA%\<app>\Cache` | Read-only cache measurement using `tgc.exe` |
 
-Measurements count logical file bytes. They skip symlinks, Windows reparse points and nested Unix filesystems. On macOS, run bare `tgc` in an interactive terminal to open Library Check, Ledger Status and Protected Rules. Press **1–3** to select a report, **↑/↓** or **k/j** to scroll, **Page Up/Down** to page, **B** to go back and **Q** to quit. The same read-only Library and ledger information is available through `tgc check` and `tgc status`. Application Support, Preferences, Containers and the other scanned Library categories outside Caches are report-only for cleanup.
+Measurements count logical file bytes. They skip symlinks, Windows reparse points and nested Unix filesystems. On macOS, run bare `tgc` in an interactive terminal to open Library Check, Ledger Status, Protected Rules and Aged Caches. Press **1–4** to select a report, **↑/↓** or **k/j** to scroll, **Page Up/Down** to page, **B** to go back and **Q** to quit. The same read-only Library and ledger information is available through `tgc check` and `tgc status`. Application Support, Preferences, Containers and the other scanned Library categories outside Caches are report-only for cleanup.
 
 ## Review and archive old macOS cache files
 
-The aged-cache preview selects regular files under `~/Library/Caches` whose last modification was at least 365 days ago. The rule applies to each file independently. New files in the same folder remain in place. TGC skips system paths, explicit protection rules, open files and paths it cannot safely access.
+Open **4 Aged caches (dry run)** in the terminal menu, or run `tgc sweep --aged-caches`. The preview selects regular files last modified at least 365 days ago from recognized folders in `~/Library/Caches`.
+
+- Microsoft Edge, Chrome, Chromium and Brave disk, code and GPU caches in their standard cache roots, including the `Default` and numbered `Profile N` layouts.
+- Edge network and Foundation cache data, Visual Studio Code Foundation cache data, and app-specific `thumbnails` caches.
+
+Newer files in the same folder stay in place. TGC skips symlinks, application bundles, browser profile data such as histories, bookmarks and site storage, Visual Studio Code settings and extensions, and paths protected by the ledger or ignore file.
 
 To keep a path, pin the file or its containing directory before applying a preview. Quote a path beginning with `~/` so TGC can expand it.
 
