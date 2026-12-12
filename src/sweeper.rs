@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SWEEPER
-//!   VERSION:      y2026.6 SV v0.2.4
+//!   VERSION:      y2026.7 SV v0.2.5
 //!   REMARKS:      ARCHIVE-BEFORE-PURGE (`.tar.gz` COMPACTION VIA NATIVE
 //!                 `/usr/bin/tar`), GOOGLE DRIVE BACKUP GATE (`step_4350`),
 //!                 FLAT `~/.tgc_trash/manifest.dat`, TWO-TIER 7-DAY PURGE,
@@ -36,7 +36,7 @@ use std::process::Command;
 
 use crate::backup;
 use crate::guard;
-use crate::ledger::{write_atomic_checked, Ledger, LedgerRecord};
+use crate::ledger::{parse_ascii_u64, write_atomic_checked, Ledger, LedgerRecord};
 use crate::roots::OwnerIndex;
 use crate::scanner::{is_safelisted, SCAN_CATEGORIES};
 
@@ -600,7 +600,7 @@ pub fn purge_trash(
             let Some(ts_str) = name.split('_').next() else {
                 continue;
             };
-            let Ok(ts) = ts_str.parse::<u64>() else {
+            let Some(ts) = parse_ascii_u64(ts_str) else {
                 continue;
             };
             if !opts.force && now.saturating_sub(ts) < TRASH_PURGE_TTL_SECS {
@@ -650,7 +650,7 @@ pub fn purge_trash(
 
         // Case 2: Legacy `<timestamp>/` subdirectory
         if meta.is_dir() {
-            let Ok(batch_epoch) = name.parse::<u64>() else {
+            let Some(batch_epoch) = parse_ascii_u64(&name) else {
                 continue;
             };
             if !opts.force && now.saturating_sub(batch_epoch) < TRASH_PURGE_TTL_SECS {
@@ -1227,6 +1227,30 @@ mod tests {
             !trash.join("1764718800_orphan.tar.gz").exists(),
             "must never silently archive sibling `orphan` when file_name() is non-UTF-8"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn purge_trash_ignores_plus_prefixed_archive_filenames() {
+        let base = std::env::temp_dir().join(format!("tgc_purge_plus_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let trash = base.join(".tgc_trash");
+        fs::create_dir_all(&trash).unwrap();
+
+        let weird = trash.join("+0_important.tar.gz");
+        fs::write(&weird, b"keep").unwrap();
+
+        let rep = purge_trash(
+            &trash,
+            &base.join("audit.log"),
+            10_000_000,
+            PurgeOptions {
+                execute: true,
+                force: false,
+            },
+        );
+        assert_eq!(rep.purged_items, 0);
+        assert!(weird.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

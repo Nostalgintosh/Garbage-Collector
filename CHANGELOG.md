@@ -1,5 +1,11 @@
 # The Garbage Collector changelog
 
+## y2026.7 SV v0.2.5
+
+- Blocked symlinked and non-directory `tgc_backups` subdirectories inside `My Drive` during `step_4350_backup_to_gdrive` and added `sync_all()` before readback verification.
+- Enforced Unix device-ID (`dev()`) filesystem mount boundaries in `scanner::entry_size_bytes` (`3000-COMPUTE-ENTRY-BYTES`).
+- Enforced strictly ASCII digit parsing (`parse_ascii_u64`) for `PIC 9` numeric fields in `LedgerRecord::from_fixed_line` and `purge_trash` timestamps, rejecting `+`-prefixed inputs.
+- Added `--` end-of-options support to `tgc protect` and `tgc restore`, and added trailing-slash normalization fallback to `Ledger::unprotect`.
 ## y2026.6 SV v0.2.4
 
 - Hardened `step_0000_load_ledger` and `TGCSWEEP` to fail closed (`RC = 12`) when an existing `ignore.dat` cannot be read or when `.app` owner indexing reports unreadable app-root/plist errors (unless `--force`).

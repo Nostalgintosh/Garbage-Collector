@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SCANNER
-//!   VERSION:      y2026.6 SV v0.2.4
+//!   VERSION:      y2026.7 SV v0.2.5
 //!   REMARKS:      ~/Library WALKER & MACOS SYSTEM SAFELIST FILTER.
 //!
 //! ENVIRONMENT DIVISION.
@@ -164,7 +164,7 @@ pub fn scan_library(home: &Path, owners: &OwnerIndex, ledger: &Ledger) -> ScanSu
                 continue;
             }
 
-            let size_bytes = entry_size_bytes(&path, 0, &mut summary.partial_errors);
+            let size_bytes = entry_size_bytes(&path, &meta, &mut summary.partial_errors);
             summary.dangling.push(DanglingRef {
                 path,
                 category,
@@ -301,8 +301,35 @@ pub fn is_safelisted(entry_name: &str) -> bool {
     )
 }
 
-/// 3000-COMPUTE-ENTRY-BYTES — Recursive byte count without following symlinks.
-fn entry_size_bytes(path: &Path, depth: usize, partial_errors: &mut Vec<(PathBuf, String)>) -> u64 {
+/// 3000-COMPUTE-ENTRY-BYTES — Recursive byte count without following symlinks or crossing mount points.
+fn entry_size_bytes(
+    path: &Path,
+    root_meta: &fs::Metadata,
+    partial_errors: &mut Vec<(PathBuf, String)>,
+) -> u64 {
+    #[cfg(unix)]
+    let root_dev = {
+        use std::os::unix::fs::MetadataExt;
+        root_meta.dev()
+    };
+    #[cfg(not(unix))]
+    let _ = root_meta;
+
+    entry_size_bytes_bounded(
+        path,
+        0,
+        #[cfg(unix)]
+        root_dev,
+        partial_errors,
+    )
+}
+
+fn entry_size_bytes_bounded(
+    path: &Path,
+    depth: usize,
+    #[cfg(unix)] root_dev: u64,
+    partial_errors: &mut Vec<(PathBuf, String)>,
+) -> u64 {
     const MAX_DEPTH: usize = 16;
     if depth > MAX_DEPTH {
         return 0;
@@ -322,6 +349,14 @@ fn entry_size_bytes(path: &Path, depth: usize, partial_errors: &mut Vec<(PathBuf
         return 0;
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != root_dev {
+            return 0;
+        }
+    }
+
     if meta.is_file() {
         return meta.len();
     }
@@ -331,9 +366,11 @@ fn entry_size_bytes(path: &Path, depth: usize, partial_errors: &mut Vec<(PathBuf
         match fs::read_dir(path) {
             Ok(entries) => {
                 for entry in entries.flatten() {
-                    total = total.saturating_add(entry_size_bytes(
+                    total = total.saturating_add(entry_size_bytes_bounded(
                         &entry.path(),
                         depth + 1,
+                        #[cfg(unix)]
+                        root_dev,
                         partial_errors,
                     ));
                 }
@@ -443,5 +480,33 @@ mod tests {
             summary.skipped_categories.contains(&containers),
             "PermissionDenied category must be recorded in skipped_categories to protect ledger TTLs"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entry_size_bytes_ignores_cross_device_entries_and_symlinks() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+
+        let base = std::env::temp_dir().join(format!("tgc_scanner_dev_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("Library/Caches/com.example.devtest");
+        let outside = base.join("outside");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(dir.join("local.bin"), [1u8; 64]).unwrap();
+        fs::write(outside.join("big.bin"), [2u8; 4096]).unwrap();
+        symlink(&outside, dir.join("mount_link")).unwrap();
+
+        let meta = fs::symlink_metadata(&dir).unwrap();
+        let mut errs = Vec::new();
+        // Matching dev counts local bytes only (64 B)
+        assert_eq!(entry_size_bytes(&dir, &meta, &mut errs), 64);
+        // Mismatched root_dev simulates a foreign mount point and returns 0
+        assert_eq!(
+            entry_size_bytes_bounded(&dir, 0, meta.dev().wrapping_add(1), &mut errs),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
