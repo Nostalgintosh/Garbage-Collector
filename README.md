@@ -2,7 +2,9 @@
 
 **Local release candidate `y2026.8 SV v1.0.0-rc.1`**
 
-TGC shows what space an application cache uses and which macOS cache files are eligible for reversible cleanup. This capture is from the release binary against a disposable home containing one old file and one newer file.
+TGC shows what space an application cache uses and which macOS cache files are eligible for reversible cleanup. The terminal image shows the release binary's output from a disposable home containing one old file and one newer file.
+
+![Aged-cache preview selects one 16-byte file last modified at least 365 days ago.](docs/images/aged-cache-preview.png)
 
 ```text
 $ tgc --no-color sweep --aged-caches

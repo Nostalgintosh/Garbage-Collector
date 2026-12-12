@@ -141,3 +141,7 @@ The release version update introduces no new dependencies, tools, or third-party
 - Reviewed the saved preview, file and directory confinement, restore workspace, independent recovery record, direct Drive readback, and fixture-only tests and console capture. These changes use project-authored Rust, shell fixture code and the standard library. The package adds zero external crates, bundled executables or imported assets.
 - macOS provides `tar`, `lsof` and `shasum` as separate tools. Cloud-backed cleanup still invokes user-installed rclone as a separate process. The review consulted its command contract and copied no source or other materials. [rclone license](https://rclone.org/licence/)
 - Reviewed the Cargo package metadata, root notice and both governing texts. The MIT track retains the copyright and permission notices. The Apache-2.0 track retains the license and applicable notices and requires marking modified files in distributed derivatives. The governing license files are unchanged. [OSI MIT text](https://opensource.org/license/mit) · [Apache 2.0 text](https://www.apache.org/licenses/LICENSE-2.0)
+
+#### README terminal image
+
+- The project-authored PNG renders the exact preview output from the `7f6f98d` release binary using synthetic data in a disposable home. The README retains the text transcript. The image was rendered with macOS AppKit and its system fonts. The commit includes only the generated PNG and documentation changes. The existing MIT or Apache-2.0 terms apply. [Terminal image](docs/images/aged-cache-preview.png)
