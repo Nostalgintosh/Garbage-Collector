@@ -52,12 +52,12 @@ Both available tracks are **permissive**—there is no copyleft or source-code d
 
 ## 4. Track-Specific Breakdown ("The Fine Print")
 
-### Track A: MIT License
+### TRACK A: MIT License
 * **Best for:** Teams wanting minimal friction and maximum flexibility.
 * **What you must actually do:** Include the original copyright notice and the full MIT permission notice in all copies or substantial portions of the software.
 * **What you do NOT get:** An explicit patent grant or trademark rights.
 
-### Track B: Apache License 2.0
+### TRACK B: Apache License 2.0
 * **Best for:** Enterprise teams requiring explicit patent protection.
 * **What you must actually do:**
   1. Give recipients a copy of Apache 2.0 and retain applicable copyright, patent, trademark, and attribution notices in distributed derivative source.
