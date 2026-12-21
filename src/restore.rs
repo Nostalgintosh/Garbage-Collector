@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-RESTORE
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.10 SV v0.2.7
 //!   PURPOSE:      UNPACK COMPACTED `.tar.gz` ARCHIVES FROM `~/.tgc_trash`
 //!                 USING FLAT `manifest.dat` AND PIN AS `P` (PROTECTED).
 //!
@@ -74,11 +74,11 @@ pub fn step_5000_restore_archive(
     let mut remaining_lines: Vec<String> = Vec::new();
 
     for line in raw_manifest.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let record = line.trim_end_matches('\r');
+        if record.trim().is_empty() {
             continue;
         }
-        let mut parts = trimmed.splitn(2, '|');
+        let mut parts = record.splitn(2, '|');
         if let (Some(archive_name), Some(orig_path)) = (parts.next(), parts.next()) {
             let arch_lower = archive_name.to_ascii_lowercase();
             let orig_lower = orig_path.to_ascii_lowercase();
@@ -91,7 +91,7 @@ pub fn step_5000_restore_archive(
                 continue;
             }
         }
-        remaining_lines.push(trimmed.to_string());
+        remaining_lines.push(record.to_string());
     }
 
     let (archive_name, orig_path) = matched.ok_or_else(|| {
@@ -270,6 +270,35 @@ mod tests {
             &audit_path,
         );
         assert_eq!(conflict, Err(RC_WARN_OR_SKIP));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bh7_restore_preserves_trailing_space_in_manifest_paths() {
+        let base = std::env::temp_dir().join(format!("tgc_bh7_restore_space_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let trash_dir = base.join(".tgc_trash");
+        let ledger_path = base.join("Library/Application Support/tgc/ledger.dat");
+        let audit_path = base.join("Library/Application Support/tgc/audit.log");
+        let orig = base.join("Library/Caches/com.example.trailing ");
+        fs::create_dir_all(&orig).unwrap();
+        fs::write(orig.join("data.bin"), b"keep-me").unwrap();
+
+        step_4300_compact_and_drop(&orig, &trash_dir, &base, 1_764_718_800, false, None).unwrap();
+        assert!(!orig.exists());
+
+        let restored = step_5000_restore_archive(
+            "com.example.trailing",
+            &trash_dir,
+            &ledger_path,
+            &base,
+            &audit_path,
+        )
+        .unwrap();
+        assert_eq!(restored, orig);
+        assert_eq!(fs::read(orig.join("data.bin")).unwrap(), b"keep-me");
 
         let _ = fs::remove_dir_all(&base);
     }

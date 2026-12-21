@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-ROOTS
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.10 SV v0.2.7
 //!   REMARKS:      MACOS `.app` BUNDLE (BOUNDED DEPTH-3, D_TYPE PRUNED)
 //!                 & `$PATH` ACTIVE OWNER INDEXER.
 //!
@@ -100,14 +100,16 @@ impl OwnerIndex {
             index.step_1120_scan_path_bins(dir);
         }
 
-        // 3. Index launchd job labels (Apple daemons + installed vendor helper services)
+        // 3. Index launchd job labels (Apple daemons, system services, and per-user ~/Library/LaunchAgents)
+        let user_launch_agents = home.join("Library").join("LaunchAgents");
         for dir in [
-            "/System/Library/LaunchAgents",
-            "/System/Library/LaunchDaemons",
-            "/Library/LaunchAgents",
-            "/Library/LaunchDaemons",
+            Path::new("/System/Library/LaunchAgents"),
+            Path::new("/System/Library/LaunchDaemons"),
+            Path::new("/Library/LaunchAgents"),
+            Path::new("/Library/LaunchDaemons"),
+            user_launch_agents.as_path(),
         ] {
-            index.step_1150_index_launchd_labels(Path::new(dir));
+            index.step_1150_index_launchd_labels(dir);
         }
 
         // 4. Index Apple framework names: system services keep ~/Library state under their
@@ -219,8 +221,21 @@ impl OwnerIndex {
         self.app_bundle_count += 1;
 
         let plist_path = app_path.join("Contents").join("Info.plist");
-        if !plist_path.exists() {
-            return;
+        match fs::symlink_metadata(&plist_path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                self.partial_errors.push((
+                    plist_path,
+                    "refusing symlinked or non-regular Info.plist".to_string(),
+                ));
+                return;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return,
+            Err(err) => {
+                self.partial_errors
+                    .push((plist_path, format!("unreadable Info.plist: {err}")));
+                return;
+            }
         }
 
         match parse_info_plist(&plist_path) {
@@ -282,8 +297,15 @@ impl OwnerIndex {
     /// - Third-party labels are owned as exact bundle IDs only (never as a whole vendor),
     ///   so a leftover helper daemon cannot shield an entire uninstalled vendor namespace.
     pub fn step_1150_index_launchd_labels(&mut self, dir: &Path) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
+        let entries = match fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(err) => {
+                if err.kind() == ErrorKind::PermissionDenied {
+                    self.partial_errors
+                        .push((dir.to_path_buf(), format!("permission denied: {err}")));
+                }
+                return;
+            }
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -900,6 +922,40 @@ mod tests {
         assert!(!idx.has_owner("InnerHelper"));
         assert!(!idx.has_owner("Hidden"));
         assert!(!idx.has_owner("TooDeep"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bh7_indexes_user_launch_agents_and_flags_dangling_info_plist_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("tgc_bh7_roots_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. User LaunchAgent plist under ~/Library/LaunchAgents must establish ownership
+        let user_agents = base.join("Library/LaunchAgents");
+        fs::create_dir_all(&user_agents).unwrap();
+        fs::write(user_agents.join("com.user.helper.agent.plist"), b"<plist/>").unwrap();
+
+        let idx = OwnerIndex::build(&base);
+        assert!(
+            idx.has_owner("com.user.helper.agent"),
+            "active ~/Library/LaunchAgents plist must be indexed as owner"
+        );
+
+        // 2. Dangling symlink at Contents/Info.plist must be reported in partial_errors
+        let bad_app = base.join("Applications/BrokenLink.app/Contents");
+        fs::create_dir_all(&bad_app).unwrap();
+        symlink(base.join("nonexistent/Info.plist"), bad_app.join("Info.plist")).unwrap();
+
+        let mut app_idx = OwnerIndex::default();
+        app_idx.step_1100_walk_app_dir(&base.join("Applications"), 0);
+        assert!(
+            !app_idx.partial_errors.is_empty(),
+            "dangling Info.plist symlink must not be silently skipped"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1,12 +1,12 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-CLI
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.10 SV v0.2.7
 //!   REMARKS:      ZERO-DEPENDENCY `std::env::args` PARM PARSER.
 //!
 //! DATA DIVISION.
 //!   WORKING-STORAGE SECTION.
-//!     01 WS-VERSION   PIC X(17) VALUE "y2026.2 SV v0.2.0".
+//!     01 WS-VERSION   PIC X(18) VALUE "y2026.10 SV v0.2.7".
 //!     01 WS-COMMAND   (CHECK | STATUS | SWEEP | PROTECT | RESTORE | PURGE | HELP | VERSION).
 //!
 //! PROCEDURE DIVISION.
@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-pub const VERSION: &str = "y2026.2 SV v0.2.0";
+pub const VERSION: &str = "y2026.10 SV v0.2.7";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cli {
@@ -58,6 +58,9 @@ pub enum Command {
         force: bool,
         verbose: bool,
     },
+    Inventory {
+        jsonl: bool,
+    },
     Help,
     Version,
 }
@@ -90,9 +93,20 @@ pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 0;
+    let mut after_double_dash = false;
     while i < args.len() {
         let arg = args[i].as_str();
+        if after_double_dash {
+            positional.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         match arg {
+            "--" => {
+                after_double_dash = true;
+                positional.push(args[i].clone());
+                i += 1;
+            }
             "--no-color" => {
                 no_color = true;
                 i += 1;
@@ -104,6 +118,12 @@ pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
                         Some("usage: --ledger <path/to/ledger.dat>".to_string()),
                     )
                 })?;
+                if next.is_empty() || next.starts_with('-') {
+                    return Err(CliError::new(
+                        "invalid or empty value for `--ledger`",
+                        Some("usage: --ledger <path/to/ledger.dat>".to_string()),
+                    ));
+                }
                 ledger_path = Some(PathBuf::from(next));
                 i += 2;
             }
@@ -157,11 +177,12 @@ pub fn parse_args(args: &[String]) -> Result<Cli, CliError> {
         "protect" => parse_protect(rest)?,
         "restore" => parse_restore(rest)?,
         "purge" => parse_purge(rest)?,
+        "inventory" => parse_inventory(rest)?,
         other => {
             return Err(CliError::new(
                 format!("unknown subcommand `{other}`"),
                 Some(
-                    "available subcommands: cache-preview, check, status, sweep, protect, restore, purge, help"
+                    "available subcommands: cache-preview, check, status, inventory, sweep, protect, restore, purge, help"
                         .to_string(),
                 ),
             ));
@@ -250,6 +271,12 @@ fn parse_sweep(args: &[String]) -> Result<Command, CliError> {
                         Some("usage: --rclone-remote gdrive:tgc_backups".to_string()),
                     )
                 })?;
+                if next.is_empty() || next.starts_with('-') {
+                    return Err(CliError::new(
+                        "invalid or empty value for `--rclone-remote`",
+                        Some("usage: --rclone-remote gdrive:tgc_backups".to_string()),
+                    ));
+                }
                 rclone_remote = Some(next.clone());
                 i += 2;
             }
@@ -294,9 +321,21 @@ fn parse_protect(args: &[String]) -> Result<Command, CliError> {
     let mut target: Option<String> = None;
     let mut remove = false;
     let mut list = false;
+    let mut after_double_dash = false;
 
     for arg in args {
+        if after_double_dash {
+            if target.is_some() {
+                return Err(CliError::new(
+                    format!("unexpected extra target `{arg}`"),
+                    Some("specify one path, bundle ID, or app name at a time".to_string()),
+                ));
+            }
+            target = Some(arg.clone());
+            continue;
+        }
         match arg.as_str() {
+            "--" => after_double_dash = true,
             "--remove" | "-r" => remove = true,
             "--list" | "-l" => list = true,
             "-h" | "--help" => return Ok(Command::Help),
@@ -334,8 +373,20 @@ fn parse_protect(args: &[String]) -> Result<Command, CliError> {
 
 fn parse_restore(args: &[String]) -> Result<Command, CliError> {
     let mut target: Option<String> = None;
+    let mut after_double_dash = false;
     for arg in args {
+        if after_double_dash {
+            if target.is_some() {
+                return Err(CliError::new(
+                    format!("unexpected extra target `{arg}`"),
+                    Some("specify one trashed path or identifier to restore".to_string()),
+                ));
+            }
+            target = Some(arg.clone());
+            continue;
+        }
         match arg.as_str() {
+            "--" => after_double_dash = true,
             "-h" | "--help" => return Ok(Command::Help),
             other if other.starts_with('-') => {
                 return Err(CliError::new(
@@ -393,6 +444,52 @@ fn parse_purge(args: &[String]) -> Result<Command, CliError> {
     })
 }
 
+fn parse_inventory(args: &[String]) -> Result<Command, CliError> {
+    let mut jsonl = true;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                let next = args.get(i + 1).ok_or_else(|| {
+                    CliError::new(
+                        "missing value for `--format`",
+                        Some("usage: tgc inventory --format jsonl".to_string()),
+                    )
+                })?;
+                if next.eq_ignore_ascii_case("jsonl") {
+                    jsonl = true;
+                    i += 2;
+                } else {
+                    return Err(CliError::new(
+                        format!("unsupported format `{next}` for `tgc inventory`"),
+                        Some("supported format: jsonl".to_string()),
+                    ));
+                }
+            }
+            arg if arg.starts_with("--format=") => {
+                let val = &arg["--format=".len()..];
+                if val.eq_ignore_ascii_case("jsonl") {
+                    jsonl = true;
+                    i += 1;
+                } else {
+                    return Err(CliError::new(
+                        format!("unsupported format `{val}` for `tgc inventory`"),
+                        Some("supported format: jsonl".to_string()),
+                    ));
+                }
+            }
+            "-h" | "--help" => return Ok(Command::Help),
+            other => {
+                return Err(CliError::new(
+                    format!("unexpected argument `{other}` for `tgc inventory`"),
+                    Some("usage: tgc inventory [--format jsonl]".to_string()),
+                ));
+            }
+        }
+    }
+    Ok(Command::Inventory { jsonl })
+}
+
 /// 3000-FORMAT-USAGE
 pub fn usage_text() -> String {
     format!(
@@ -409,6 +506,7 @@ SUBCOMMANDS:
 MACOS SUBCOMMANDS:
     check      Index installed owners and scan ~/Library; --execute updates ledger.dat (never deletes)
     status     Inspect quarantined references (Q), protected rules (P), and TTL timers
+    inventory  Emit read-only JSONL ledger inventory (`--format jsonl`) for Mdsegafire Shell sync
     sweep      Move expired references to ~/.tgc_trash/<ts>/ (defaults to --dry-run)
     restore    Restore an item from ~/.tgc_trash/ back to its original path and mark it P
     purge      Permanently delete ~/.tgc_trash/ batches older than 7 days (defaults to --dry-run)
@@ -557,5 +655,35 @@ mod tests {
         let cli = parse_args(&s(&["--ledger", "/tmp/test.dat", "status", "-v"])).unwrap();
         assert_eq!(cli.ledger_path, Some(PathBuf::from("/tmp/test.dat")));
         assert_eq!(cli.command, Command::Status { verbose: true });
+
+        let inv = parse_args(&s(&["inventory", "--format", "jsonl"])).unwrap();
+        assert_eq!(inv.command, Command::Inventory { jsonl: true });
+    }
+
+    #[test]
+    fn bh7_cli_rejects_empty_and_flag_values_and_honors_double_dash() {
+        assert!(parse_args(&s(&["--ledger", "", "status"])).is_err());
+        assert!(parse_args(&s(&["--ledger", "--no-color", "status"])).is_err());
+        assert!(parse_args(&s(&["sweep", "--rclone-remote", "--no-backup"])).is_err());
+        assert!(parse_args(&s(&["sweep", "--rclone-remote", ""])).is_err());
+
+        let prot = parse_args(&s(&["protect", "--", "--no-color"])).unwrap();
+        assert!(!prot.no_color);
+        assert_eq!(
+            prot.command,
+            Command::Protect {
+                target: Some("--no-color".to_string()),
+                remove: false,
+                list: false,
+            }
+        );
+
+        let rest = parse_args(&s(&["restore", "--", "--weird-app"])).unwrap();
+        assert_eq!(
+            rest.command,
+            Command::Restore {
+                target: "--weird-app".to_string(),
+            }
+        );
     }
 }
