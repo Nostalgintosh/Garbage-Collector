@@ -126,3 +126,9 @@ The release version update introduces no new dependencies, tools, or third-party
 - The governing MIT and Apache 2.0 texts and Cargo license expression continue to apply.
 
 - The three listings display structured scan, ledger, and ignore-file data. Library Check uses the existing structured scan results and macOS system calls to resolve account names and format modification times. The dry run shares the CLI's ownership checks, reconciliation, and safety gates.
+
+#### Daily-use sweep guard and Mdsegafire Shell inventory sync
+
+- Reviewed the daily-use activity guard (`src/sweeper.rs`), Mdsegafire Shell safelist prefixes (`src/scanner.rs`), and read-only `tgc inventory [--format jsonl]` subcommand (`src/cli.rs`, `src/main.rs`) on branch `feat/daily-use-guard-mdsegafire-sync` based on `9df91de`.
+- All changes use original Rust code and the Rust standard library. The update adds no external crates, bundled tools, or third-party code or assets.
+- The governing `MIT` and `Apache-2.0` license texts and Cargo `MIT OR Apache-2.0` license expression continue to apply.

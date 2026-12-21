@@ -33,10 +33,11 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::UNIX_EPOCH;
 
 use crate::backup;
 use crate::guard;
-use crate::ledger::{Ledger, LedgerRecord};
+use crate::ledger::{Ledger, LedgerRecord, DROP_TTL_SECS};
 use crate::roots::OwnerIndex;
 use crate::scanner::{is_safelisted, SCAN_CATEGORIES};
 
@@ -260,6 +261,26 @@ pub fn sweep(
             continue;
         }
 
+        // Daily/active-use guard: never delete an item modified within the 30-day TTL window
+        // (even under `--force`), protecting items actively used on a daily basis.
+        if let Some(age_secs) = recently_used_age_secs(&entry.path, now) {
+            let reason = format!(
+                "recently used / active (modified {} ago; daily-use guard)",
+                crate::diag::format_duration(age_secs)
+            );
+            log_audit(
+                audit_file,
+                now,
+                opts.execute,
+                "SKIPPED",
+                entry.size_bytes,
+                &entry.path,
+                &reason,
+            );
+            report.skipped_safety.push((entry, reason));
+            continue;
+        }
+
         if opts.check_lsof && has_open_handles(&entry.path) {
             log_audit(
                 audit_file,
@@ -416,6 +437,81 @@ pub fn verify_safe_target(path: &Path, home: &Path) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Returns `Some(age_secs)` when `path` or any non-symlink entry inside it (same Unix device)
+/// was modified within the last `DROP_TTL_SECS` (30 days), protecting daily-used items.
+pub fn recently_used_age_secs(path: &Path, now: u64) -> Option<u64> {
+    let latest = latest_activity_epoch(path)?;
+    // Ignore far-future mtimes (e.g., synthetic 1970 test clocks) while tolerating minor NTP skew.
+    if latest <= now.saturating_add(300) {
+        let age = now.saturating_sub(latest);
+        if age < DROP_TTL_SECS {
+            return Some(age);
+        }
+    }
+    None
+}
+
+fn latest_activity_epoch(root: &Path) -> Option<u64> {
+    const MAX_ENTRIES: usize = 20_000;
+    let root_meta = fs::symlink_metadata(root).ok()?;
+    if root_meta.file_type().is_symlink() {
+        return None;
+    }
+    #[cfg(unix)]
+    let root_dev = {
+        use std::os::unix::fs::MetadataExt;
+        root_meta.dev()
+    };
+
+    let meta_mtime = |m: &fs::Metadata| {
+        m.modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+    };
+
+    let mut latest = meta_mtime(&root_meta);
+    if !root_meta.is_dir() {
+        return latest;
+    }
+
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                return latest;
+            }
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.dev() != root_dev {
+                    continue;
+                }
+            }
+            if let Some(ts) = meta_mtime(&meta) {
+                latest = Some(latest.map_or(ts, |cur| cur.max(ts)));
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+
+    latest
 }
 
 /// 3000-CHECK-OPEN-HANDLES — Checks if any live process holds an open handle via `lsof`.
@@ -897,6 +993,52 @@ mod tests {
         );
         assert_eq!(due.staged.len(), 1);
         assert!(!target.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn daily_used_recently_modified_item_is_never_swept() {
+        let base = std::env::temp_dir().join(format!("tgc_daily_use_guard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let target = base.join("Library/Caches/com.daily.active.tool");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("session.db"), b"used-today").unwrap();
+
+        let now = crate::ledger::now_epoch_secs();
+        let sixty_days_ago = now.saturating_sub(2 * DROP_TTL_SECS);
+        let mut ledger = Ledger::default();
+        ledger.reconcile(
+            sixty_days_ago,
+            &[(target.clone(), "com.daily.active.tool".into(), 10)],
+        );
+
+        let owners = OwnerIndex::default();
+        let fds = FileDescriptors::resolve(&base, None);
+        let rep = sweep(
+            &mut ledger,
+            &owners,
+            &base,
+            &fds.trash_dir,
+            &fds.audit_file,
+            now,
+            SweepOptions {
+                execute: true,
+                force: true,
+                check_lsof: false,
+                require_backup: false,
+                rclone_remote: None,
+            },
+        );
+
+        assert!(
+            rep.staged.is_empty(),
+            "daily-used item modified today must never be swept even with --force"
+        );
+        assert_eq!(rep.skipped_safety.len(), 1);
+        assert!(rep.skipped_safety[0].1.contains("daily-use guard"));
+        assert!(target.join("session.db").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

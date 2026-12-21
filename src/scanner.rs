@@ -255,6 +255,15 @@ pub fn is_safelisted(entry_name: &str) -> bool {
             | "ollama"
             | "typescript"
             | "ms-playwright"
+            // Mdsegafire Shell (`mdgs` / `msh`)
+            | "mdgs"
+            | "msh"
+            | "mdsegafire"
+            | "mdsegafireshell"
+            | "mdsegafyre"
+            | "mdsegafyreshell"
+            | "mdsegrafyre"
+            | "mdsegrafyreshell"
     )
 }
 
@@ -317,6 +326,8 @@ mod tests {
         assert!(is_safelisted("group.com.apple.notes"));
         assert!(is_safelisted(".GlobalPreferences.plist"));
         assert!(is_safelisted("tgc"));
+        assert!(is_safelisted("mdgs"));
+        assert!(is_safelisted("MdsegafireShell"));
         assert!(is_safelisted("CrashReporter"));
         assert!(is_safelisted("Homebrew"));
         // Apple items without a `com.apple` prefix
