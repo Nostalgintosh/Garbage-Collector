@@ -10,7 +10,7 @@
 > TGC is available under your choice of MIT or Apache 2.0. Both permit private and commercial use and closed-source distribution, subject to the terms of the chosen license.
 
 # BRIEF — Baseline Rights, Intent, & Explanation File
-**Release Version:** [`y2026.2 SV v0.2.0`](https://github.com/Nostalgintosh/Garbage-Collector/tree/v0.2.0)  
+**Release Version:** [`y2026.10 SV v0.2.7`](https://github.com/Nostalgintosh/Garbage-Collector/tree/v0.2.7)  
 **Project:** The Garbage Collector (tgc)  
 **Copyright:** Copyright (c) 2026 Nostalgintosh  
 **Available License Tracks:** `MIT` | `Apache-2.0`  
@@ -129,6 +129,11 @@ The release version update introduces no new dependencies, tools, or third-party
 
 #### Daily-use sweep guard and Mdsegafire Shell inventory sync
 
-- Reviewed the daily-use activity guard (`src/sweeper.rs`), Mdsegafire Shell safelist prefixes (`src/scanner.rs`), and read-only `tgc inventory [--format jsonl]` subcommand (`src/cli.rs`, `src/main.rs`) on branch `feat/daily-use-guard-mdsegafire-sync` based on `9df91de`.
+- Reviewed the daily-use activity guard (`src/sweeper.rs`), Mdsegafire Shell safelist prefixes (`src/scanner.rs`), and read-only `tgc inventory [--format jsonl]` subcommand (`src/cli.rs`, `src/main.rs`) on branch `feat/daily-use-guard-mdsegafire-sync` (`b58f0af`) based on `9df91de`.
 - All changes use original Rust code and the Rust standard library. The update adds no external crates, bundled tools, or third-party code or assets.
 - The governing `MIT` and `Apache-2.0` license texts and Cargo `MIT OR Apache-2.0` license expression continue to apply.
+
+### y2026.10 SV v0.2.7 (2026-12-21 Security & Reliability Bounty Pass)
+
+- Reviewed the security and reliability fixes (`BH7-01`–`BH7-04`) across `src/sweeper.rs`, `src/cli.rs`, `src/roots.rs`, and `src/restore.rs` on branch `bounty/daily-2026-12-21` (BFS daily-use fail-closed traversal, CLI `--` and option-value validation, `~/Library/LaunchAgents` and dangling `Info.plist` symlink detection, and `manifest.dat` trailing-space preservation).
+- All fixes and regression tests use original pure Rust `std` code; `Cargo.toml` continues to declare zero external crates (`MIT OR Apache-2.0`), no third-party assets or copyleft material were added, and the governing `MIT` and `Apache-2.0` license texts continue to apply.

@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SWEEPER
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.10 SV v0.2.7
 //!   REMARKS:      ARCHIVE-BEFORE-PURGE (`.tar.gz` COMPACTION VIA NATIVE
 //!                 `/usr/bin/tar`), GOOGLE DRIVE BACKUP GATE (`step_4350`),
 //!                 FLAT `~/.tgc_trash/manifest.dat`, TWO-TIER 7-DAY PURGE,
@@ -28,9 +28,9 @@
 //!   6000-WRITE-AUDIT-RECORD.
 //! ======================================================================
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
@@ -262,12 +262,8 @@ pub fn sweep(
         }
 
         // Daily/active-use guard: never delete an item modified within the 30-day TTL window
-        // (even under `--force`), protecting items actively used on a daily basis.
-        if let Some(age_secs) = recently_used_age_secs(&entry.path, now) {
-            let reason = format!(
-                "recently used / active (modified {} ago; daily-use guard)",
-                crate::diag::format_duration(age_secs)
-            );
+        // (even under `--force`), failing closed on unreadable or truncated subtrees.
+        if let Some(reason) = daily_use_skip_reason(&entry.path, now) {
             log_audit(
                 audit_file,
                 now,
@@ -439,25 +435,39 @@ pub fn verify_safe_target(path: &Path, home: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Returns `Some(age_secs)` when `path` or any non-symlink entry inside it (same Unix device)
-/// was modified within the last `DROP_TTL_SECS` (30 days), protecting daily-used items.
-pub fn recently_used_age_secs(path: &Path, now: u64) -> Option<u64> {
-    let latest = latest_activity_epoch(path)?;
-    // Ignore far-future mtimes (e.g., synthetic 1970 test clocks) while tolerating minor NTP skew.
-    if latest <= now.saturating_add(300) {
-        let age = now.saturating_sub(latest);
-        if age < DROP_TTL_SECS {
-            return Some(age);
-        }
-    }
-    None
+#[derive(Debug, PartialEq, Eq)]
+enum ActivityCheck {
+    Latest(Option<u64>),
+    ProtectedReason(&'static str),
 }
 
-fn latest_activity_epoch(root: &Path) -> Option<u64> {
-    const MAX_ENTRIES: usize = 20_000;
-    let root_meta = fs::symlink_metadata(root).ok()?;
+/// Returns a skip reason if `path` was active within `DROP_TTL_SECS`, or if an unreadable/truncated
+/// subtree prevents proving inactivity (fail closed for daily-use safety).
+pub fn daily_use_skip_reason(path: &Path, now: u64) -> Option<String> {
+    const MAX_ENTRIES: usize = 50_000;
+    match inspect_activity_bfs(path, now, MAX_ENTRIES) {
+        ActivityCheck::ProtectedReason(why) => Some(format!("{why}; daily-use guard")),
+        ActivityCheck::Latest(Some(latest)) => {
+            let age = now.saturating_sub(latest);
+            if age < DROP_TTL_SECS {
+                Some(format!(
+                    "recently used / active (modified {} ago; daily-use guard)",
+                    crate::diag::format_duration(age)
+                ))
+            } else {
+                None
+            }
+        }
+        ActivityCheck::Latest(None) => None,
+    }
+}
+
+fn inspect_activity_bfs(root: &Path, now: u64, max_entries: usize) -> ActivityCheck {
+    let Ok(root_meta) = fs::symlink_metadata(root) else {
+        return ActivityCheck::Latest(None);
+    };
     if root_meta.file_type().is_symlink() {
-        return None;
+        return ActivityCheck::Latest(None);
     }
     #[cfg(unix)]
     let root_dev = {
@@ -465,28 +475,46 @@ fn latest_activity_epoch(root: &Path) -> Option<u64> {
         root_meta.dev()
     };
 
-    let meta_mtime = |m: &fs::Metadata| {
-        m.modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
+    // Ignore far-future timestamps per entry (e.g., synthetic 1970 test clocks) while
+    // tolerating minor NTP skew, and check both `modified()` and `created()`.
+    let max_valid_ts = now.saturating_add(300);
+    let record_meta_ts = |m: &fs::Metadata, cur: &mut Option<u64>| {
+        for ts_opt in [m.modified().ok(), m.created().ok()] {
+            if let Some(secs) = ts_opt
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+            {
+                if secs <= max_valid_ts {
+                    *cur = Some(cur.map_or(secs, |prev| prev.max(secs)));
+                }
+            }
+        }
     };
 
-    let mut latest = meta_mtime(&root_meta);
+    let mut latest = None;
+    record_meta_ts(&root_meta, &mut latest);
     if !root_meta.is_dir() {
-        return latest;
+        return ActivityCheck::Latest(latest);
     }
 
-    let mut stack = vec![root.to_path_buf()];
+    let mut queue = VecDeque::from([root.to_path_buf()]);
     let mut visited = 0usize;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+    while let Some(dir) = queue.pop_front() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                return ActivityCheck::ProtectedReason(
+                    "unreadable subdirectory cannot prove inactivity",
+                );
+            }
+            Err(_) => continue,
         };
         for entry in entries.flatten() {
             visited += 1;
-            if visited > MAX_ENTRIES {
-                return latest;
+            if visited > max_entries {
+                return ActivityCheck::ProtectedReason(
+                    "large directory exceeded activity-scan budget",
+                );
             }
             let p = entry.path();
             let Ok(meta) = fs::symlink_metadata(&p) else {
@@ -502,16 +530,14 @@ fn latest_activity_epoch(root: &Path) -> Option<u64> {
                     continue;
                 }
             }
-            if let Some(ts) = meta_mtime(&meta) {
-                latest = Some(latest.map_or(ts, |cur| cur.max(ts)));
-            }
+            record_meta_ts(&meta, &mut latest);
             if meta.is_dir() {
-                stack.push(p);
+                queue.push_back(p);
             }
         }
     }
 
-    latest
+    ActivityCheck::Latest(latest)
 }
 
 /// 3000-CHECK-OPEN-HANDLES — Checks if any live process holds an open handle via `lsof`.
@@ -678,13 +704,17 @@ pub fn purge_trash(
         if let Ok(raw) = fs::read_to_string(&manifest_path) {
             let kept: Vec<&str> = raw
                 .lines()
-                .filter(|line| {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        return false;
+                .filter_map(|line| {
+                    let record = line.trim_end_matches('\r');
+                    if record.trim().is_empty() {
+                        return None;
                     }
-                    let arch = trimmed.split('|').next().unwrap_or("");
-                    !purged_archive_names.contains(arch)
+                    let arch = record.split('|').next().unwrap_or("");
+                    if purged_archive_names.contains(arch) {
+                        None
+                    } else {
+                        Some(record)
+                    }
                 })
                 .collect();
             let mut out = kept.join("\n");
@@ -1041,5 +1071,131 @@ mod tests {
         assert!(target.join("session.db").exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bh7_daily_use_guard_bfs_and_unreadable_subdir_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("tgc_bh7_daily_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let target = base.join("Library/Caches/com.locked.daily");
+        let locked_sub = target.join("locked_subdir");
+        fs::create_dir_all(&locked_sub).unwrap();
+        fs::write(locked_sub.join("active.db"), b"secret-active").unwrap();
+
+        // Backdate outer `target` mtime to 2020 so only inspecting `locked_subdir` reveals activity
+        let _ = Command::new("/usr/bin/touch")
+            .args(["-t", "202001010000"])
+            .arg(&locked_sub)
+            .arg(&target)
+            .status();
+
+        fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let now = crate::ledger::now_epoch_secs();
+        let sixty_days_ago = now.saturating_sub(2 * DROP_TTL_SECS);
+        let mut ledger = Ledger::default();
+        ledger.reconcile(
+            sixty_days_ago,
+            &[(target.clone(), "com.locked.daily".into(), 64)],
+        );
+        let owners = OwnerIndex::default();
+        let fds = FileDescriptors::resolve(&base, None);
+        let rep = sweep(
+            &mut ledger,
+            &owners,
+            &base,
+            &fds.trash_dir,
+            &fds.audit_file,
+            now,
+            SweepOptions {
+                execute: false,
+                force: true,
+                check_lsof: false,
+                require_backup: false,
+                rclone_remote: None,
+            },
+        );
+
+        let _ = fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&base);
+
+        assert!(
+            rep.staged.is_empty() && rep.skipped_safety.len() == 1,
+            "unreadable subdir in daily-use check must fail closed, got staged={:?}",
+            rep.staged
+        );
+
+        // Also prove BFS finds a shallow active file before exhausting a tiny entry budget on a deep stale subtree
+        let bfs_base = std::env::temp_dir().join(format!("tgc_bh7_bfs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&bfs_base);
+        let deep_stale = bfs_base.join("a_stale/nested/deeper");
+        let shallow_active = bfs_base.join("b_active");
+        fs::create_dir_all(&deep_stale).unwrap();
+        fs::create_dir_all(&shallow_active).unwrap();
+        for i in 0..15 {
+            let f = deep_stale.join(format!("old_{i}.bin"));
+            fs::write(&f, b"old").unwrap();
+            let _ = Command::new("/usr/bin/touch")
+                .args(["-t", "202001010000"])
+                .arg(&f)
+                .status();
+        }
+        let _ = Command::new("/usr/bin/touch")
+            .args(["-t", "202001010000"])
+            .args([
+                deep_stale.as_path(),
+                bfs_base.join("a_stale/nested").as_path(),
+                bfs_base.join("a_stale").as_path(),
+                bfs_base.as_path(),
+            ])
+            .status();
+        fs::write(shallow_active.join("today.db"), b"fresh").unwrap();
+
+        match inspect_activity_bfs(&bfs_base, now, 12) {
+            ActivityCheck::Latest(Some(ts)) => assert!(
+                now.saturating_sub(ts) < 300,
+                "BFS must see shallow_active/today.db before hitting budget in deep_stale"
+            ),
+            ActivityCheck::ProtectedReason(_) => {}
+            other => panic!("unexpected BFS activity result: {other:?}"),
+        }
+
+        // Also prove purge_trash preserves trailing-space paths on kept manifest.dat lines
+        let purge_base = std::env::temp_dir().join(format!("tgc_bh7_purge_space_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&purge_base);
+        let trash = purge_base.join(".tgc_trash");
+        fs::create_dir_all(&trash).unwrap();
+        let old_arch = trash.join("1000_expired.tar.gz");
+        let fresh_arch = trash.join(format!("{}_kept_space .tar.gz", now.saturating_sub(60)));
+        fs::write(&old_arch, b"old-tgz").unwrap();
+        fs::write(&fresh_arch, b"new-tgz").unwrap();
+        let kept_line = format!(
+            "{}_kept_space .tar.gz|/Users/test/Library/Caches/com.example.trailing ",
+            now.saturating_sub(60)
+        );
+        let manifest_path = trash.join("manifest.dat");
+        fs::write(
+            &manifest_path,
+            format!("1000_expired.tar.gz|/Users/test/Library/Caches/com.old\n{kept_line}\n"),
+        )
+        .unwrap();
+        let prep = purge_trash(
+            &trash,
+            &purge_base.join("audit.log"),
+            now,
+            PurgeOptions {
+                execute: true,
+                force: false,
+            },
+        );
+        assert_eq!(prep.purged_items, 1);
+        let after = fs::read_to_string(&manifest_path).unwrap();
+        assert_eq!(after, format!("{kept_line}\n"));
+
+        let _ = fs::remove_dir_all(&bfs_base);
+        let _ = fs::remove_dir_all(&purge_base);
     }
 }

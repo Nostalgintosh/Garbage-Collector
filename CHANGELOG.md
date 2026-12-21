@@ -1,5 +1,13 @@
 # The Garbage Collector changelog
 
+## y2026.10 SV v0.2.7
+
+- Switched `sweeper::daily_use_skip_reason` to breadth-first traversal (`VecDeque`) checking both `modified()` and `created()`, and failed closed on unreadable (`PermissionDenied`) or budget-truncated subdirectories so daily-used directories cannot be falsely swept.
+- Hardened `TGC-CLI` (`src/cli.rs`) to stop extracting `--no-color`/`--ledger` after `--`, add `--` end-of-options support to `protect`/`restore`, and reject empty or flag-like values after `--ledger` and `--rclone-remote`.
+- Indexed per-user `~/Library/LaunchAgents` plists in `OwnerIndex::build`, reported `PermissionDenied` launchd roots, and rejected dangling `Contents/Info.plist` symlinks via `symlink_metadata` instead of silently skipping them.
+- Fixed trailing-space path corruption in `manifest.dat` during `tgc restore` and `tgc purge` by stripping only `\r` instead of calling `.trim()`.
+- Added the daily-use activity guard, `Mdsegafire Shell` safelist protection, and read-only `tgc inventory --format jsonl` synchronization.
+
 ## y2026.2 SV v0.2.0
 
 - Added a macOS installer that signs TGC with a stable identity so macOS can retain app-data access approvals across reinstalls.
