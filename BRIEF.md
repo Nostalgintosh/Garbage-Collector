@@ -10,7 +10,7 @@
 > TGC is available under your choice of MIT or Apache 2.0. Both permit private and commercial use and closed-source distribution, subject to the terms of the chosen license.
 
 # BRIEF — Baseline Rights, Intent, & Explanation File
-**Release Version:** [`y2026.10 SV v0.2.7`](https://github.com/Nostalgintosh/Garbage-Collector/tree/v0.2.7)  
+**Release Version:** [`y2026.11 SV v0.2.8`](https://github.com/Nostalgintosh/Garbage-Collector/tree/v0.2.8)  
 **Project:** The Garbage Collector (tgc)  
 **Copyright:** Copyright (c) 2026 Nostalgintosh  
 **Available License Tracks:** `MIT` | `Apache-2.0`  
@@ -136,4 +136,9 @@ The release version update introduces no new dependencies, tools, or third-party
 ### y2026.10 SV v0.2.7 (2026-12-21 Security & Reliability Bounty Pass)
 
 - Reviewed the security and reliability fixes (`BH7-01`–`BH7-04`) across `src/sweeper.rs`, `src/cli.rs`, `src/roots.rs`, and `src/restore.rs` on branch `bounty/daily-2026-12-21` (BFS daily-use fail-closed traversal, CLI `--` and option-value validation, `~/Library/LaunchAgents` and dangling `Info.plist` symlink detection, and `manifest.dat` trailing-space preservation).
+- All fixes and regression tests use original pure Rust `std` code; `Cargo.toml` continues to declare zero external crates (`MIT OR Apache-2.0`), no third-party assets or copyleft material were added, and the governing `MIT` and `Apache-2.0` license texts continue to apply.
+
+### y2026.11 SV v0.2.8 (2026-12-22 Security & Reliability Bounty Pass)
+
+- Reviewed `BH8-01` (`src/sweeper.rs` `inspect_activity_bfs` `PermissionDenied` fail-closed handling on `symlink_metadata`/directory entry errors) and `BH8-02` (`src/main.rs` + `src/ledger.rs` `expand_tilde` reuse in `render_inventory_lines`) on branch `bounty/daily-2026-12-22`.
 - All fixes and regression tests use original pure Rust `std` code; `Cargo.toml` continues to declare zero external crates (`MIT OR Apache-2.0`), no third-party assets or copyleft material were added, and the governing `MIT` and `Apache-2.0` license texts continue to apply.

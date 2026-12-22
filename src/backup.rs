@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-BACKUP
-//!   VERSION:      y2026.10 SV v0.2.7
+//!   VERSION:      y2026.11 SV v0.2.8
 //!   PURPOSE:      ZERO-CRATE GOOGLE DRIVE BACKUP GATE BEFORE DELETION.
 //!
 //! ENVIRONMENT DIVISION.

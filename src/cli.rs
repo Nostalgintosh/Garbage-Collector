@@ -1,12 +1,12 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-CLI
-//!   VERSION:      y2026.10 SV v0.2.7
+//!   VERSION:      y2026.11 SV v0.2.8
 //!   REMARKS:      ZERO-DEPENDENCY `std::env::args` PARM PARSER.
 //!
 //! DATA DIVISION.
 //!   WORKING-STORAGE SECTION.
-//!     01 WS-VERSION   PIC X(18) VALUE "y2026.10 SV v0.2.7".
+//!     01 WS-VERSION   PIC X(18) VALUE "y2026.11 SV v0.2.8".
 //!     01 WS-COMMAND   (CHECK | STATUS | SWEEP | PROTECT | RESTORE | PURGE | HELP | VERSION).
 //!
 //! PROCEDURE DIVISION.
@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-pub const VERSION: &str = "y2026.10 SV v0.2.7";
+pub const VERSION: &str = "y2026.11 SV v0.2.8";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cli {

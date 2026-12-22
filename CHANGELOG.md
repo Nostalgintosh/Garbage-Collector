@@ -1,5 +1,10 @@
 # The Garbage Collector changelog
 
+## y2026.11 SV v0.2.8
+
+- Failed closed inside `sweeper::inspect_activity_bfs` when `fs::read_dir` iteration or `fs::symlink_metadata` encounters `ErrorKind::PermissionDenied` (such as `0o444` read-only non-executable subdirectories), preventing daily-use guard bypasses.
+- Expanded `~/...` and `~` protected rule paths via `ledger::expand_tilde` in `render_inventory_lines` so `tgc inventory --format jsonl` syncs tilde-pinned protected targets with `Mdsegafire Shell`.
+
 ## y2026.10 SV v0.2.7
 
 - Switched `sweeper::daily_use_skip_reason` to breadth-first traversal (`VecDeque`) checking both `modified()` and `created()`, and failed closed on unreadable (`PermissionDenied`) or budget-truncated subdirectories so daily-used directories cannot be falsely swept.

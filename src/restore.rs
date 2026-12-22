@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-RESTORE
-//!   VERSION:      y2026.10 SV v0.2.7
+//!   VERSION:      y2026.11 SV v0.2.8
 //!   PURPOSE:      UNPACK COMPACTED `.tar.gz` ARCHIVES FROM `~/.tgc_trash`
 //!                 USING FLAT `manifest.dat` AND PIN AS `P` (PROTECTED).
 //!

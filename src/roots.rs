@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-ROOTS
-//!   VERSION:      y2026.10 SV v0.2.7
+//!   VERSION:      y2026.11 SV v0.2.8
 //!   REMARKS:      MACOS `.app` BUNDLE (BOUNDED DEPTH-3, D_TYPE PRUNED)
 //!                 & `$PATH` ACTIVE OWNER INDEXER.
 //!

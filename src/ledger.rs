@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-LEDGER
-//!   VERSION:      y2026.10 SV v0.2.7
+//!   VERSION:      y2026.11 SV v0.2.8
 //!   REMARKS:      FIXED-WIDTH FLAT-FILE LEDGER (`ledger.dat`),
 //!                 IGNORE LIST (`ignore.dat`), AND 30-DAY TTL ENGINE.
 //!
@@ -547,7 +547,7 @@ pub fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn expand_tilde(target: &str, home: &Path) -> String {
+pub(crate) fn expand_tilde(target: &str, home: &Path) -> String {
     if let Some(rest) = target.strip_prefix("~/") {
         home.join(rest).to_string_lossy().into_owned()
     } else if target == "~" {

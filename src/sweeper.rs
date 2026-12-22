@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SWEEPER
-//!   VERSION:      y2026.10 SV v0.2.7
+//!   VERSION:      y2026.11 SV v0.2.8
 //!   REMARKS:      ARCHIVE-BEFORE-PURGE (`.tar.gz` COMPACTION VIA NATIVE
 //!                 `/usr/bin/tar`), GOOGLE DRIVE BACKUP GATE (`step_4350`),
 //!                 FLAT `~/.tgc_trash/manifest.dat`, TWO-TIER 7-DAY PURGE,
@@ -509,7 +509,16 @@ fn inspect_activity_bfs(root: &Path, now: u64, max_entries: usize) -> ActivityCh
             }
             Err(_) => continue,
         };
-        for entry in entries.flatten() {
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                    return ActivityCheck::ProtectedReason(
+                        "unreadable directory entry cannot prove inactivity",
+                    );
+                }
+                Err(_) => continue,
+            };
             visited += 1;
             if visited > max_entries {
                 return ActivityCheck::ProtectedReason(
@@ -517,8 +526,14 @@ fn inspect_activity_bfs(root: &Path, now: u64, max_entries: usize) -> ActivityCh
                 );
             }
             let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else {
-                continue;
+            let meta = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                    return ActivityCheck::ProtectedReason(
+                        "unreadable entry metadata cannot prove inactivity",
+                    );
+                }
+                Err(_) => continue,
             };
             if meta.file_type().is_symlink() {
                 continue;
@@ -1197,5 +1212,60 @@ mod tests {
 
         let _ = fs::remove_dir_all(&bfs_base);
         let _ = fs::remove_dir_all(&purge_base);
+    }
+
+    #[test]
+    fn bh8_daily_use_guard_fails_closed_on_0444_dir_lstat_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("tgc_bh8_0444_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let target = base.join("Library/Caches/com.ro.nonexec");
+        let ro_sub = target.join("sub444");
+        fs::create_dir_all(&ro_sub).unwrap();
+        fs::write(ro_sub.join("active.db"), b"live").unwrap();
+
+        let _ = Command::new("/usr/bin/touch")
+            .args(["-t", "202001010000"])
+            .arg(&ro_sub)
+            .arg(&target)
+            .status();
+        // 0444 lets read_dir() succeed while symlink_metadata() on child fails with PermissionDenied
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let now = crate::ledger::now_epoch_secs();
+        let sixty_days_ago = now.saturating_sub(2 * DROP_TTL_SECS);
+        let mut ledger = Ledger::default();
+        ledger.reconcile(
+            sixty_days_ago,
+            &[(target.clone(), "com.ro.nonexec".into(), 4)],
+        );
+        let owners = OwnerIndex::default();
+        let fds = FileDescriptors::resolve(&base, None);
+        let rep = sweep(
+            &mut ledger,
+            &owners,
+            &base,
+            &fds.trash_dir,
+            &fds.audit_file,
+            now,
+            SweepOptions {
+                execute: false,
+                force: true,
+                check_lsof: false,
+                require_backup: false,
+                rclone_remote: None,
+            },
+        );
+
+        let _ = fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&base);
+
+        assert!(
+            rep.staged.is_empty() && rep.skipped_safety.len() == 1,
+            "0444 dir where lstat returns PermissionDenied must fail closed, got staged={:?}",
+            rep.staged
+        );
     }
 }

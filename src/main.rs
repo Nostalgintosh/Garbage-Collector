@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-MAC
-//!   VERSION:      y2026.10 SV v0.2.7
+//!   VERSION:      y2026.11 SV v0.2.8
 //!   DATE-WRITTEN: 2026-12-02
 //!   REMARKS:      THE GARBAGE COLLECTOR (TGC) — MACOS EDITION.
 //!                 TREATS ~/Library METADATA LIKE RUST OWNERSHIP WITH A
@@ -51,7 +51,7 @@ mod sweeper;
 mod tui;
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cli::{Command, VERSION};
@@ -467,34 +467,48 @@ fn submit_inventory_job(state: &mut JobState, jsonl: bool, printer: &Printer) ->
         return ExitCode::from(rc);
     }
 
-    let mut items: Vec<&ledger::LedgerRecord> = state.ledger.quarantined.values().collect();
-    for rec in state.ledger.protected.values() {
-        if rec.path.is_absolute() {
-            items.push(rec);
-        }
-    }
-    items.sort_by(|a, b| a.path.cmp(&b.path));
-
-    if jsonl {
-        for item in items {
-            println!("{}", format_inventory_jsonl(item, state.now));
-        }
-        return ExitCode::from(RC_OK);
-    }
-
-    for item in items {
-        let state_label = inventory_state_label(item, state.now);
-        let drop_at = item.orphaned_epoch.saturating_add(ledger::DROP_TTL_SECS);
-        println!(
-            "{}\t{}\t{}\t{}\t{}",
-            state_label,
-            item.size_bytes,
-            item.orphaned_epoch,
-            drop_at,
-            item.path.display(),
-        );
+    for line in render_inventory_lines(&state.ledger, &state.home, state.now, jsonl) {
+        println!("{line}");
     }
     ExitCode::from(RC_OK)
+}
+
+fn render_inventory_lines(ledger: &Ledger, home: &Path, now: u64, jsonl: bool) -> Vec<String> {
+    let mut owned_items: Vec<ledger::LedgerRecord> =
+        ledger.quarantined.values().cloned().collect();
+    for rec in ledger.protected.values() {
+        let raw = rec.path.to_string_lossy();
+        let expanded = PathBuf::from(ledger::expand_tilde(&raw, home));
+        if expanded.is_absolute() {
+            let mut resolved = rec.clone();
+            resolved.path = expanded;
+            owned_items.push(resolved);
+        }
+    }
+    owned_items.sort_by(|a, b| a.path.cmp(&b.path));
+
+    if jsonl {
+        return owned_items
+            .iter()
+            .map(|item| format_inventory_jsonl(item, now))
+            .collect();
+    }
+
+    owned_items
+        .iter()
+        .map(|item| {
+            let state_label = inventory_state_label(item, now);
+            let drop_at = item.orphaned_epoch.saturating_add(ledger::DROP_TTL_SECS);
+            format!(
+                "{}\t{}\t{}\t{}\t{}",
+                state_label,
+                item.size_bytes,
+                item.orphaned_epoch,
+                drop_at,
+                item.path.display(),
+            )
+        })
+        .collect()
 }
 
 fn inventory_state_label(item: &ledger::LedgerRecord, _now: u64) -> &'static str {
@@ -1252,5 +1266,27 @@ mod tests {
         let prot_line = format_inventory_jsonl(&prot, 1_700_001_000);
         assert!(prot_line.contains("\"state\":\"protected\""));
         assert!(prot_line.contains("\"protected\":true"));
+    }
+
+    #[test]
+    fn bh8_inventory_expands_tilde_protected_paths() {
+        let home = PathBuf::from("/Users/testuser");
+        let mut ledger = Ledger::default();
+        ledger.protect(
+            "~/Library/Caches/com.example.tilde".to_string(),
+            1_700_000_000,
+            &home,
+        );
+        // Bare bundle ID rules are not filesystem paths and remain excluded
+        ledger.protect("com.example.bundleonly".to_string(), 1_700_000_000, &home);
+
+        let lines = render_inventory_lines(&ledger, &home, 1_700_001_000, true);
+        assert_eq!(
+            lines.len(),
+            1,
+            "tilde-prefixed protected path must be emitted in inventory JSONL"
+        );
+        assert!(lines[0].contains("/Users/testuser/Library/Caches/com.example.tilde"));
+        assert!(lines[0].contains("\"state\":\"protected\""));
     }
 }
