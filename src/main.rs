@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-MAC
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.11 SV v0.2.8
 //!   DATE-WRITTEN: 2026-12-02
 //!   REMARKS:      THE GARBAGE COLLECTOR (TGC) — MACOS EDITION.
 //!                 TREATS ~/Library METADATA LIKE RUST OWNERSHIP WITH A
@@ -51,7 +51,7 @@ mod sweeper;
 mod tui;
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cli::{Command, VERSION};
@@ -202,6 +202,7 @@ fn main() -> ExitCode {
                     force,
                     verbose,
                 } => submit_purge_job(&mut state, execute, force, verbose, &printer),
+                Command::Inventory { jsonl } => submit_inventory_job(&mut state, jsonl, &printer),
                 Command::CachePreview { .. } | Command::Help | Command::Version => unreachable!(),
             }
         }
@@ -457,6 +458,101 @@ fn submit_purge_job(
 
     state.sysprint.final_rc = report.max_cc;
     step_9000_emit_sysprint(printer, &state.sysprint)
+}
+
+/// Emit the current ledger inventory for shell integrations such as Mdsegafire Shell (`tgc inventory --format jsonl`).
+fn submit_inventory_job(state: &mut JobState, jsonl: bool, printer: &Printer) -> ExitCode {
+    let rc = step_0000_load_ledger(state, printer);
+    if rc >= RC_SEVERE_ERR {
+        return ExitCode::from(rc);
+    }
+
+    for line in render_inventory_lines(&state.ledger, &state.home, state.now, jsonl) {
+        println!("{line}");
+    }
+    ExitCode::from(RC_OK)
+}
+
+fn render_inventory_lines(ledger: &Ledger, home: &Path, now: u64, jsonl: bool) -> Vec<String> {
+    let mut owned_items: Vec<ledger::LedgerRecord> =
+        ledger.quarantined.values().cloned().collect();
+    for rec in ledger.protected.values() {
+        let raw = rec.path.to_string_lossy();
+        let expanded = PathBuf::from(ledger::expand_tilde(&raw, home));
+        if expanded.is_absolute() {
+            let mut resolved = rec.clone();
+            resolved.path = expanded;
+            owned_items.push(resolved);
+        }
+    }
+    owned_items.sort_by(|a, b| a.path.cmp(&b.path));
+
+    if jsonl {
+        return owned_items
+            .iter()
+            .map(|item| format_inventory_jsonl(item, now))
+            .collect();
+    }
+
+    owned_items
+        .iter()
+        .map(|item| {
+            let state_label = inventory_state_label(item, now);
+            let drop_at = item.orphaned_epoch.saturating_add(ledger::DROP_TTL_SECS);
+            format!(
+                "{}\t{}\t{}\t{}\t{}",
+                state_label,
+                item.size_bytes,
+                item.orphaned_epoch,
+                drop_at,
+                item.path.display(),
+            )
+        })
+        .collect()
+}
+
+fn inventory_state_label(item: &ledger::LedgerRecord, _now: u64) -> &'static str {
+    if item.status == ledger::STATUS_PROTECTED {
+        "protected"
+    } else {
+        "quarantined"
+    }
+}
+
+fn format_inventory_jsonl(item: &ledger::LedgerRecord, now: u64) -> String {
+    let path_str = item.path.to_string_lossy();
+    let protected = item.status == ledger::STATUS_PROTECTED;
+    let drop_at = item.orphaned_epoch.saturating_add(ledger::DROP_TTL_SECS);
+    format!(
+        "{{\"path\":\"{}\",\"size_bytes\":{},\"state\":\"{}\",\"protected\":{},\"orphaned_epoch\":{},\"quarantined_at\":{},\"last_seen_epoch\":{},\"drop_at_epoch\":{}}}",
+        json_escape(&path_str),
+        item.size_bytes,
+        inventory_state_label(item, now),
+        protected,
+        item.orphaned_epoch,
+        item.orphaned_epoch,
+        item.last_seen_epoch,
+        drop_at,
+    )
+}
+
+fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // ======================================================================
@@ -1142,4 +1238,55 @@ fn step_8000_purge_trash(state: &mut JobState, opts: PurgeOptions, printer: &Pri
 fn step_9000_emit_sysprint(printer: &Printer, summary: &SysprintSummary) -> ExitCode {
     printer.emit_sysprint(summary);
     ExitCode::from(summary.final_rc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::{DROP_TTL_SECS, LedgerRecord};
+
+    #[test]
+    fn inventory_jsonl_escapes_path_and_emits_expected_schema() {
+        let item = LedgerRecord::new_quarantined(
+            PathBuf::from("/Users/test/Library/Caches/com.example.\"quoted\"\\dir"),
+            "com.example.quoted".to_string(),
+            1_700_000_000,
+            1_700_000_500,
+            4096,
+        );
+        let line = format_inventory_jsonl(&item, 1_700_001_000);
+        assert_eq!(
+            line,
+            format!(
+                r#"{{"path":"/Users/test/Library/Caches/com.example.\"quoted\"\\dir","size_bytes":4096,"state":"quarantined","protected":false,"orphaned_epoch":1700000000,"quarantined_at":1700000000,"last_seen_epoch":1700000500,"drop_at_epoch":{}}}"#,
+                1_700_000_000 + DROP_TTL_SECS
+            )
+        );
+        let prot = LedgerRecord::new_protected("/Users/test/Library/Caches/keep".to_string(), 1_700_000_000);
+        let prot_line = format_inventory_jsonl(&prot, 1_700_001_000);
+        assert!(prot_line.contains("\"state\":\"protected\""));
+        assert!(prot_line.contains("\"protected\":true"));
+    }
+
+    #[test]
+    fn bh8_inventory_expands_tilde_protected_paths() {
+        let home = PathBuf::from("/Users/testuser");
+        let mut ledger = Ledger::default();
+        ledger.protect(
+            "~/Library/Caches/com.example.tilde".to_string(),
+            1_700_000_000,
+            &home,
+        );
+        // Bare bundle ID rules are not filesystem paths and remain excluded
+        ledger.protect("com.example.bundleonly".to_string(), 1_700_000_000, &home);
+
+        let lines = render_inventory_lines(&ledger, &home, 1_700_001_000, true);
+        assert_eq!(
+            lines.len(),
+            1,
+            "tilde-prefixed protected path must be emitted in inventory JSONL"
+        );
+        assert!(lines[0].contains("/Users/testuser/Library/Caches/com.example.tilde"));
+        assert!(lines[0].contains("\"state\":\"protected\""));
+    }
 }

@@ -1,7 +1,7 @@
 //! ======================================================================
 //! IDENTIFICATION DIVISION.
 //!   PROGRAM-ID:   TGC-SCANNER
-//!   VERSION:      y2026.2 SV v0.2.0
+//!   VERSION:      y2026.11 SV v0.2.8
 //!   REMARKS:      ~/Library WALKER & MACOS SYSTEM SAFELIST FILTER.
 //!
 //! ENVIRONMENT DIVISION.
@@ -255,6 +255,15 @@ pub fn is_safelisted(entry_name: &str) -> bool {
             | "ollama"
             | "typescript"
             | "ms-playwright"
+            // Mdsegafire Shell (`mdgs` / `msh`)
+            | "mdgs"
+            | "msh"
+            | "mdsegafire"
+            | "mdsegafireshell"
+            | "mdsegafyre"
+            | "mdsegafyreshell"
+            | "mdsegrafyre"
+            | "mdsegrafyreshell"
     )
 }
 
@@ -317,6 +326,8 @@ mod tests {
         assert!(is_safelisted("group.com.apple.notes"));
         assert!(is_safelisted(".GlobalPreferences.plist"));
         assert!(is_safelisted("tgc"));
+        assert!(is_safelisted("mdgs"));
+        assert!(is_safelisted("MdsegafireShell"));
         assert!(is_safelisted("CrashReporter"));
         assert!(is_safelisted("Homebrew"));
         // Apple items without a `com.apple` prefix
